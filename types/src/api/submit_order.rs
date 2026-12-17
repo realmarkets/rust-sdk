@@ -10,9 +10,8 @@
 //! - **Advanced Time-In-Force Options**: GTC, GTT, IOC, FOK with full validation
 //! - **Field Aliases**: Compact field aliases for efficient serialization
 //! - **Builder Pattern**: Type-safe construction with comprehensive validation
-//! - **Conditional Orders**: Stop-loss and take-profit, paired one-cancels-other
-//!   (OCO). Trailing-stop triggers are reserved vocabulary the sequencer rejects
-//!   (`TrailingStopTriggersNotSupported` 125)
+//! - **Conditional Orders**: Stop-loss, take-profit and trailing stops, paired
+//!   one-cancels-other (OCO)
 //! - **Order Linking**: Parent-child order relationships and activation triggers
 //! - **Position Management**: Reduce-only and post-only order flags
 //!
@@ -117,13 +116,40 @@
 //!     .expect("Failed to build order");
 //! ```
 //!
-//! ## Trailing stops — not supported
+//! ## Trailing stops
 //!
 //! [`Trigger::numeric_trailing_distance`] and
-//! [`Trigger::percentage_trailing_distance`] (`tntd` / `tptd` on the wire) are
-//! reserved vocabulary: the builder accepts them, but the sequencer rejects any
-//! order carrying one with `TrailingStopTriggersNotSupported` (125).
-//! [`Trigger::price`] is the only trigger it admits.
+//! [`Trigger::percentage_trailing_distance`] (`tntd` / `tptd` on the wire) trail
+//! the reference price. A `FallsBelow` order fires once the price is its distance
+//! or more below the highest since the order became active, a `RisesAbove` one
+//! once it is its distance or more above the lowest. A numeric distance is a
+//! price amount, at the market's price decimals and tick size. A percentage is a
+//! fraction greater than 0 and less than 1, with at most
+//! [`MAX_TRAILING_PERCENTAGE_DECIMAL_PLACES`] decimal places: `"0.05"` is 5%.
+//!
+//! ```rust
+//! use types::api::submit_order::{Conditional, SubmitOrderRequest, Trigger};
+//!
+//! // closes the whole position once the mark is 5% below its highest
+//! let trailing_stop = Conditional::builder()
+//!     .falls_below()
+//!     .trigger(Trigger::percentage_trailing_distance("0.05"))
+//!     .mark_price()
+//!     .percentage_of_position_at_trigger("1.0")
+//!     .build()
+//!     .expect("Failed to build conditional");
+//!
+//! let order = SubmitOrderRequest::builder()
+//!     .market("0x0000000000000000000000000000000000000000000000000000000000000789")
+//!     .account("0x0000000000000000000000000000000000000000000000000000000000000789")
+//!     .sell()
+//!     .market_order()
+//!     .immediate_or_cancel()
+//!     .reduce_only(true)
+//!     .conditional(trailing_stop)
+//!     .build()
+//!     .expect("Failed to build order");
+//! ```
 //!
 //! ## OCO (one-cancels-other) stop loss and take profit
 //!
@@ -237,6 +263,7 @@ use std::{str::FromStr, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    api::ClientIdError,
     common::{OrderType, ReferencePrice, Side, TimeInForce, TriggerCondition},
     core::{AccountId, MarketId},
 };
@@ -248,12 +275,11 @@ use crate::{
 ///
 /// # Variants
 ///
-/// - **Price**: Triggers at a specific fixed price level. **The only variant the
-///   sequencer accepts.**
-/// - **NumericTrailingDistance**: reserved — rejected with
-///   `TrailingStopTriggersNotSupported` (125)
-/// - **PercentageTrailingDistance**: reserved — rejected with
-///   `TrailingStopTriggersNotSupported` (125)
+/// - **Price**: Triggers at a specific fixed price level.
+/// - **NumericTrailingDistance**: Triggers a price amount away from the highest
+///   (or lowest) price since the order became active.
+/// - **PercentageTrailingDistance**: Triggers a fraction of that price away from
+///   it.
 ///
 /// # Field Aliases
 ///
@@ -261,6 +287,10 @@ use crate::{
 /// - `Price` can be serialized as `"trigger_price"` or `"tp"`
 /// - `NumericTrailingDistance` can be serialized as `"trigger_numeric_trailing_distance"` or `"tntd"`
 /// - `PercentageTrailingDistance` can be serialized as `"trigger_percentage_trailing_distance"` or `"tptd"`
+///
+/// A [`Conditional`] names exactly one of these keys: none, two, or one under both
+/// its name and its alias refuses the transaction as `InvalidTransactionPayload`
+/// (401).
 ///
 /// # Examples
 ///
@@ -317,34 +347,47 @@ pub enum Trigger {
     #[serde(alias = "tp")]
     Price(String),
 
-    /// Triggers when the reference price moves a fixed numeric distance from its peak/trough.
+    /// Triggers when the reference price moves a fixed price amount from its
+    /// peak or trough.
     ///
-    /// This creates a trailing trigger that follows price movements while maintaining
-    /// a constant numeric distance. The distance is measured from the most favorable
-    /// price seen since the trigger was activated.
+    /// The peak or trough is the highest or lowest reference price since the
+    /// order became active: at submission, or when it arms behind an
+    /// order-linked parent.
     ///
     /// # Behavior
-    /// - For buy orders (falls_below): Triggers when price drops by the specified amount from its highest point
-    /// - For sell orders (rises_above): Triggers when price rises by the specified amount from its lowest point
+    /// - `FallsBelow`: triggers once the price is the amount or more below its
+    ///   highest
+    /// - `RisesAbove`: triggers once the price is the amount or more above its
+    ///   lowest
+    ///
+    /// # Format
+    /// A price amount: at most the market's price decimals, and a multiple of its
+    /// tick size. For `FallsBelow`, less than the market's mark when submitted
+    /// (180): a distance at or over the price could only fire after the price
+    /// first rose past it
     ///
     /// # Example
-    /// - Trigger when BTC drops $2000 from its peak: `NumericTrailingDistance("2000.5")`
+    /// - Trigger when BTC drops $2000 from its peak: `NumericTrailingDistance("2000.0")`
     #[serde(rename = "trigger_numeric_trailing_distance")]
     #[serde(alias = "tntd")]
     NumericTrailingDistance(String),
 
-    /// Triggers when the reference price moves a percentage distance from its peak/trough.
+    /// Triggers when the reference price moves a fraction of its peak or trough
+    /// away from it.
     ///
-    /// This creates a trailing trigger that follows price movements while maintaining
-    /// a constant percentage distance. The percentage is calculated from the most favorable
-    /// price seen since the trigger was activated.
+    /// The peak or trough is the highest or lowest reference price since the
+    /// order became active: at submission, or when it arms behind an
+    /// order-linked parent.
     ///
     /// # Behavior
-    /// - For buy orders (falls_below): Triggers when price drops by the specified percentage from its highest point
-    /// - For sell orders (rises_above): Triggers when price rises by the specified percentage from its lowest point
+    /// - `FallsBelow`: triggers once the price is the fraction of its highest or
+    ///   more below it
+    /// - `RisesAbove`: triggers once the price is the fraction of its lowest or
+    ///   more above it
     ///
     /// # Format
-    /// The percentage should be expressed as a decimal (e.g., "0.05" for 5%, "0.10" for 10%)
+    /// A fraction greater than 0 and less than 1 ("0.05" for 5%), with at most
+    /// [`MAX_TRAILING_PERCENTAGE_DECIMAL_PLACES`] decimal places
     ///
     /// # Example
     /// - Trigger when BTC drops 5% from its peak: `PercentageTrailingDistance("0.05")`
@@ -375,6 +418,11 @@ pub enum Trigger {
 /// - `PercentageOfPositionAtSubmission`: `"quantity_percentage_of_position_at_submission"` or `"qppas"`
 /// - `OrderLink`: `"quantity_order_link"` or `"qol"`
 /// - `FilledOrderLink`: `"quantity_filled_order_link"` or `"qfol"`
+///
+/// A [`Conditional`] names at most one of these keys: two, or one under both its
+/// name and its alias, refuses the transaction as `InvalidTransactionPayload` (401).
+/// A key sent as `null` is not sent, except the two order-link keys, whose value
+/// is `null`: they count only when no other quantity is sent.
 ///
 /// # Use Cases
 ///
@@ -555,6 +603,12 @@ pub enum Quantity {
 /// - `timestamp` can be aliased as `"expiry_timestamp"` or `"e"`
 /// - `trigger` can be aliased as `"expiry_trigger"` or `"et"`
 ///
+/// In a [`Conditional`] the two keys go together: an `expiry_timestamp` without
+/// `expiry_trigger`, or an `expiry_trigger` of true without an `expiry_timestamp`,
+/// refuses the transaction as `InvalidTransactionPayload` (401). A lone
+/// `expiry_trigger` of false asks for nothing and is read as no expiry, and a key
+/// sent as `null` is a key not sent.
+///
 /// # Behavior
 ///
 /// ## Trigger on Expiry (`trigger: true`)
@@ -723,10 +777,10 @@ pub struct ConditionalExpiry {
 /// go at once (cancel-all, liquidation, settlement), both go with the rest,
 /// without `CancelledByOco`. The order named must be a
 /// conditional of the same account and market still waiting to trigger, pending
-/// or dormant, in no pair yet, on the same side and with the opposite trigger
-/// condition; the sequencer rejects the link otherwise (`OcoLinkedOrderNotFound`,
-/// `OcoLinkedOrderNotPending`, `OcoLinkedOrderAlreadyLinked`, `OcoSideMismatch`,
-/// `OcoTriggerConditionMismatch`).
+/// or dormant, in no pair yet, and with the opposite trigger condition, on
+/// either side; the sequencer rejects the link otherwise
+/// (`OcoLinkedOrderNotFound`, `OcoLinkedOrderNotPending`,
+/// `OcoLinkedOrderAlreadyLinked`, `OcoTriggerConditionMismatch`).
 ///
 /// # Examples
 ///
@@ -831,21 +885,36 @@ pub struct ConditionalExpiry {
 ///
 /// # Validation Rules
 ///
+/// Before any rule below, a conditional only decodes with exactly one trigger key,
+/// at most one quantity key, and an `expiry_timestamp` together with its
+/// `expiry_trigger` (a lone `expiry_trigger` of false is read as no expiry). A key
+/// sent as `null` is a key not sent, but for the two order-link quantities, whose
+/// value is `null` and which count only when no other quantity is sent. No key
+/// may be sent twice, under its name or its alias, and none of these keys may
+/// carry a value of the wrong type. Otherwise the whole transaction is refused as
+/// `InvalidTransactionPayload` (401).
+///
 /// 1. **Trigger**: `trigger_condition`, `trigger` and `reference_price` are all
-///    required; the trigger must be `Price` (a trailing distance is rejected, 125)
+///    required. A price or numeric trailing distance follows the market's price
+///    decimals and tick size (130-132, 140-141 / 169-173), and a falls-below
+///    numeric distance is less than the market's mark when it has one (180); a
+///    trailing percentage is greater than 0 and less than 1 in whole basis points
+///    (174-176)
 /// 2. **Quantity**: required (136), and must be `Absolute` or a percentage in
 ///    `(0,1]`; `OrderLink` / `FilledOrderLink` are rejected (133)
 /// 3. **Expiry**: if present, in the future and no later than
 ///    [`MAX_EXPIRY_TIMESTAMP_MS`] (106 / 150)
 /// 4. **Activation**: exactly one of the two parent ids, a client id that is not
-///    empty, plus a valid `order_linked_activation_fill_quantity`
-///    (145 / 146 / 156 / 147 / 148)
+///    empty, too long or of a refused character, plus a valid
+///    `order_linked_activation_fill_quantity` (145 / 146 / 156 / 166 / 178 / 147 / 148)
 /// 5. **OCO**: one of the two partner ids (157), a client id that is not empty
-///    (158) and not the order's own (159); a partner earlier in the same
+///    (158), too long (167) or of a refused character (179), and not the order's
+///    own (159); a partner earlier in the same
 ///    transaction, on the same market, must be able to pair with it (160 to 164)
 /// 6. **Close on trigger**: only on a reduce-only order (151) that is not
 ///    post-only, fill-or-kill or good-till-time (152 / 153 / 154)
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "ConditionalKeys")]
 pub struct Conditional {
     /// Specifies the direction of the price condition that will trigger this order.
     ///
@@ -860,7 +929,6 @@ pub struct Conditional {
     /// - **Stop-loss orders**: `FallsBelow` to sell when price drops
     /// - **Buy-stop orders**: `RisesAbove` to buy when price breaks resistance
     /// - **Take-profit orders**: `RisesAbove` to sell when target price is reached
-    #[serde(alias = "t")]
     pub trigger_condition: TriggerCondition,
 
     /// The specific trigger mechanism (price level or trailing distance).
@@ -880,7 +948,6 @@ pub struct Conditional {
     /// - **LastTrade**: For traditional spot market orders
     /// - **Index**: For manipulation-resistant triggers
     /// - **Mark**: For margin and derivatives trading
-    #[serde(alias = "rp")]
     pub reference_price: ReferencePrice,
 
     /// Optional expiration specification for the conditional order.
@@ -917,7 +984,9 @@ pub struct Conditional {
     ///
     /// # Constraints
     /// - Cannot be used with `order_linked_activation_order_id`
-    /// - Must not be empty (156)
+    /// - Must not be empty (156), longer than
+    ///   [`MAX_CLIENT_ID_BYTES`](crate::api::MAX_CLIENT_ID_BYTES) bytes (166), or carry a
+    ///   character [`is_client_id_char`](crate::api::is_client_id_char) refuses (178)
     /// - Requires `order_linked_activation_fill_quantity` to be specified
     /// - The referenced order must be a non-conditional order of the same account and
     ///   market, live or submitted earlier in the same transaction
@@ -926,7 +995,6 @@ pub struct Conditional {
     /// - Bracket orders where stop-loss activates after entry order fills
     /// - Scaling strategies with multiple conditional orders per parent
     /// - Risk management systems with automatic hedging
-    #[serde(alias = "olcid")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_linked_activation_client_order_id: Option<String>,
 
@@ -940,10 +1008,7 @@ pub struct Conditional {
     /// - Requires `order_linked_activation_fill_quantity` to be specified
     /// - The referenced order must be a non-conditional order of the same account and
     ///   market, live or submitted earlier in the same transaction
-    #[serde(alias = "oloid")]
-    #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(deserialize_with = "deserialize_optional_u128_from_string_or_number")]
     #[serde(serialize_with = "serialize_optional_u128_as_string")]
     pub order_linked_activation_order_id: Option<u128>,
 
@@ -971,7 +1036,6 @@ pub struct Conditional {
     /// - `"0.5"`: arm once the parent has 0.5 units filled
     /// - `"100"`: arm once the parent has 100 units filled
     /// - the market's lot size: arm on the parent's first fill
-    #[serde(alias = "olq")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order_linked_activation_fill_quantity: Option<String>,
 
@@ -984,6 +1048,8 @@ pub struct Conditional {
     /// # Constraints
     /// - Cannot be used with `oco_order_link_order_id` (157)
     /// - Must not be empty (158), nor this order's own client order id (159)
+    /// - At most [`MAX_CLIENT_ID_BYTES`](crate::api::MAX_CLIENT_ID_BYTES) bytes (167), each
+    ///   a character [`is_client_id_char`](crate::api::is_client_id_char) takes (179)
     /// - The referenced order must be a conditional of the same account and
     ///   market still waiting to trigger, pending or dormant, in no pair yet, on
     ///   the same side and with the opposite trigger condition; one submitted
@@ -991,7 +1057,6 @@ pub struct Conditional {
     ///
     /// # Use Cases
     /// - A take profit and a stop loss on the same position
-    #[serde(alias = "ococid")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oco_order_link_client_order_id: Option<String>,
 
@@ -1006,10 +1071,7 @@ pub struct Conditional {
     /// - The referenced order must be one `oco_order_link_client_order_id` could
     ///   name, already submitted: an order earlier in the same transaction has no
     ///   id to name it by yet
-    #[serde(alias = "ocooid")]
-    #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(deserialize_with = "deserialize_optional_u128_from_string_or_number")]
     #[serde(serialize_with = "serialize_optional_u128_as_string")]
     pub oco_order_link_order_id: Option<u128>,
 
@@ -1035,9 +1097,232 @@ pub struct Conditional {
     /// # Constraints
     /// - The order must be reduce-only (151)
     /// - It cannot be post-only (152), fill-or-kill (153) or good-till-time (154)
+    pub close_on_trigger: bool,
+}
+
+/// A [`Conditional`] as it is decoded: one field per key it may carry, under its
+/// name or its alias. The derive refuses a key sent twice and reads every key of
+/// the trigger, the quantity and the expiry whatever is beside it; `try_from`
+/// then holds them to one trigger, at most one quantity and an expiry of both
+/// keys. Decoding `Conditional`'s flattened fields directly would keep the first
+/// of two triggers or quantities, and read an expiry or a quantity that fails to
+/// decode as none.
+///
+/// A key whose value is `null` is a key not sent, as for every optional field, so
+/// a client may write all of them. The order-link quantities are the exception:
+/// `null` is their value, so they are read as sent, and give way to any other
+/// quantity.
+#[derive(Deserialize)]
+struct ConditionalKeys {
+    #[serde(alias = "t")]
+    trigger_condition: TriggerCondition,
+    #[serde(alias = "tp")]
+    trigger_price: Option<String>,
+    #[serde(alias = "tntd")]
+    trigger_numeric_trailing_distance: Option<String>,
+    #[serde(alias = "tptd")]
+    trigger_percentage_trailing_distance: Option<String>,
+    #[serde(alias = "rp")]
+    reference_price: ReferencePrice,
+    #[serde(alias = "e")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_u128_from_string_or_number"
+    )]
+    expiry_timestamp: Option<u128>,
+    #[serde(alias = "et")]
+    expiry_trigger: Option<bool>,
+    #[serde(alias = "q")]
+    quantity: Option<String>,
+    #[serde(alias = "qppat")]
+    quantity_percentage_of_position_at_trigger: Option<String>,
+    #[serde(alias = "qppas")]
+    quantity_percentage_of_position_at_submission: Option<String>,
+    #[serde(alias = "qol")]
+    #[serde(default, deserialize_with = "deserialize_some")]
+    quantity_order_link: Option<()>,
+    #[serde(alias = "qfol")]
+    #[serde(default, deserialize_with = "deserialize_some")]
+    quantity_filled_order_link: Option<()>,
+    #[serde(alias = "olcid")]
+    order_linked_activation_client_order_id: Option<String>,
+    #[serde(alias = "oloid")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_u128_from_string_or_number"
+    )]
+    order_linked_activation_order_id: Option<u128>,
+    #[serde(alias = "olq")]
+    order_linked_activation_fill_quantity: Option<String>,
+    #[serde(alias = "ococid")]
+    oco_order_link_client_order_id: Option<String>,
+    #[serde(alias = "ocooid")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_u128_from_string_or_number"
+    )]
+    oco_order_link_order_id: Option<u128>,
     #[serde(alias = "cot")]
     #[serde(default)]
-    pub close_on_trigger: bool,
+    close_on_trigger: bool,
+}
+
+/// Why the keys of a conditional make no [`Conditional`]. The decoder reports it
+/// with its position, and admission refuses the transaction as
+/// `InvalidTransactionPayload` (401).
+#[derive(Debug, thiserror::Error)]
+enum ConditionalDecodeError {
+    #[error(
+        "a conditional names no trigger: one of trigger_price, \
+         trigger_numeric_trailing_distance or trigger_percentage_trailing_distance"
+    )]
+    NoTrigger,
+    #[error("a conditional names more than one trigger: {}", .0.join(", "))]
+    ManyTriggers(Vec<&'static str>),
+    #[error("a conditional names more than one quantity: {}", .0.join(", "))]
+    ManyQuantities(Vec<&'static str>),
+    #[error("a conditional expiry_timestamp needs its expiry_trigger")]
+    ExpiryTimestampAlone,
+    #[error("a conditional expiry_trigger of true needs an expiry_timestamp")]
+    ExpiryTriggerAlone,
+}
+
+impl ConditionalKeys {
+    /// the one trigger key sent, taken out
+    fn take_trigger(&mut self) -> Result<Trigger, ConditionalDecodeError> {
+        let sent = at_most_one([
+            (
+                "trigger_price",
+                self.trigger_price.take().map(Trigger::Price),
+            ),
+            (
+                "trigger_numeric_trailing_distance",
+                self.trigger_numeric_trailing_distance
+                    .take()
+                    .map(Trigger::NumericTrailingDistance),
+            ),
+            (
+                "trigger_percentage_trailing_distance",
+                self.trigger_percentage_trailing_distance
+                    .take()
+                    .map(Trigger::PercentageTrailingDistance),
+            ),
+        ]);
+        return sent
+            .map_err(ConditionalDecodeError::ManyTriggers)?
+            .ok_or(ConditionalDecodeError::NoTrigger);
+    }
+
+    /// the quantity key sent, taken out; none when none was. an order-link one
+    /// only counts when no other quantity is sent: its value is always `null`, so
+    /// a client writing every key sends it beside the quantity it means
+    fn take_quantity(&mut self) -> Result<Option<Quantity>, ConditionalDecodeError> {
+        let order_link = self.take_order_link_quantity();
+        let sent = self
+            .take_sized_quantity()
+            .map_err(ConditionalDecodeError::ManyQuantities)?;
+        return match sent {
+            Some(quantity) => Ok(Some(quantity)),
+            None => order_link.map_err(ConditionalDecodeError::ManyQuantities),
+        };
+    }
+
+    /// the absolute or percentage quantity sent, taken out; every name sent when
+    /// more than one was
+    fn take_sized_quantity(&mut self) -> Result<Option<Quantity>, Vec<&'static str>> {
+        return at_most_one([
+            ("quantity", self.quantity.take().map(Quantity::Absolute)),
+            (
+                "quantity_percentage_of_position_at_trigger",
+                self.quantity_percentage_of_position_at_trigger
+                    .take()
+                    .map(Quantity::PercentageOfPositionAtTrigger),
+            ),
+            (
+                "quantity_percentage_of_position_at_submission",
+                self.quantity_percentage_of_position_at_submission
+                    .take()
+                    .map(Quantity::PercentageOfPositionAtSubmission),
+            ),
+        ]);
+    }
+
+    /// the order-link quantity sent, taken out; both names when both were
+    fn take_order_link_quantity(&mut self) -> Result<Option<Quantity>, Vec<&'static str>> {
+        return at_most_one([
+            (
+                "quantity_order_link",
+                self.quantity_order_link
+                    .take()
+                    .map(|()| Quantity::OrderLink),
+            ),
+            (
+                "quantity_filled_order_link",
+                self.quantity_filled_order_link
+                    .take()
+                    .map(|()| Quantity::FilledOrderLink),
+            ),
+        ]);
+    }
+
+    /// the expiry of both keys; none when neither was sent, or only an
+    /// `expiry_trigger` of false, which asks for nothing
+    fn expiry(&self) -> Result<Option<ConditionalExpiry>, ConditionalDecodeError> {
+        return match (self.expiry_timestamp, self.expiry_trigger) {
+            (Some(timestamp), Some(trigger)) => Ok(Some(ConditionalExpiry { timestamp, trigger })),
+            (None, None | Some(false)) => Ok(None),
+            (Some(_), None) => Err(ConditionalDecodeError::ExpiryTimestampAlone),
+            (None, Some(true)) => Err(ConditionalDecodeError::ExpiryTriggerAlone),
+        };
+    }
+}
+
+impl TryFrom<ConditionalKeys> for Conditional {
+    type Error = ConditionalDecodeError;
+
+    fn try_from(mut keys: ConditionalKeys) -> Result<Conditional, ConditionalDecodeError> {
+        let trigger = keys.take_trigger()?;
+        let quantity = keys.take_quantity()?;
+        let expiry = keys.expiry()?;
+        return Ok(Conditional {
+            trigger_condition: keys.trigger_condition,
+            trigger,
+            reference_price: keys.reference_price,
+            expiry,
+            quantity,
+            order_linked_activation_client_order_id: keys.order_linked_activation_client_order_id,
+            order_linked_activation_order_id: keys.order_linked_activation_order_id,
+            order_linked_activation_fill_quantity: keys.order_linked_activation_fill_quantity,
+            oco_order_link_client_order_id: keys.oco_order_link_client_order_id,
+            oco_order_link_order_id: keys.oco_order_link_order_id,
+            close_on_trigger: keys.close_on_trigger,
+        });
+    }
+}
+
+/// The value of the one key of `named` that was sent, none when none was, and
+/// every name sent when more than one was.
+fn at_most_one<T, const N: usize>(
+    named: [(&'static str, Option<T>); N],
+) -> Result<Option<T>, Vec<&'static str>> {
+    let mut sent: Vec<(&'static str, T)> = named
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .collect();
+    if sent.len() > 1 {
+        return Err(sent.into_iter().map(|(name, _)| name).collect());
+    }
+    return Ok(sent.pop().map(|(_, value)| value));
+}
+
+// a key that is sent is `Some`, `null` included: for the order-link quantities
+// `null` is the value, and `Option`'s own decoding would read it as not sent
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    return T::deserialize(deserializer).map(Some);
 }
 
 /// Complete order submission request with support for all order types and advanced features.
@@ -1076,7 +1361,8 @@ pub struct Conditional {
 ///
 /// The following fields must be specified (either explicitly or via builder):
 /// - `market`: Market identifier
-/// - `account`: Account identifier
+/// - `account`: the account's [`AccountId`], not its
+///   [`AccountObjectId`](crate::core::AccountObjectId)
 /// - `side`: Buy or Sell
 /// - `tif`: Time in force (GTC, GTT, IOC, FOK)
 /// - `order_type`: Market or Limit
@@ -1227,8 +1513,8 @@ pub struct Conditional {
 /// GTT order with expiry:
 /// ```json
 /// {
-///   "market": "DOGEBTC",
-///   "account": "trader789",
+///   "market": "0x5efc5ad00c209baf4c5d77dfd1be18e8b50916e53adbe2142ae1b47af445303c",
+///   "account": "0xcc6ebf909253ea35314bb28d91321f6415827c01790fba84aaf570c87372850a",
 ///   "side": "Buy",
 ///   "tif": "GTT",
 ///   "expiry_timestamp": 1800000000000,
@@ -1244,7 +1530,7 @@ pub struct Conditional {
 ///
 /// The request undergoes comprehensive validation including:
 /// - Market existence and validity
-/// - Account authorization
+/// - Account authorization: `account` is an account of the transaction's owner
 /// - Price and quantity format and precision
 /// - Order type and price consistency
 /// - Time-in-force and expiry consistency
@@ -1279,7 +1565,8 @@ pub struct SubmitOrderRequest {
     #[serde(skip_serializing)]
     pub market_id: MarketId,
 
-    /// The account identifier that owns this order.
+    /// The [`AccountId`] of the account that owns this order: its static id, not
+    /// its [`AccountObjectId`](crate::core::AccountObjectId).
     ///
     /// This identifies which trading account the order belongs to and is used
     /// for position tracking, balance checks, and order management.
@@ -1289,7 +1576,9 @@ pub struct SubmitOrderRequest {
     /// - Must be `0x` and 64 lower-case hex digits, as an [`AccountId`] displays;
     ///   any other spelling, even of the same id, is refused with
     ///   `NonCanonicalAccountId` (502)
-    /// - Must be authorized to trade in the specified market
+    /// - Must be an account of the transaction's `owner`, or the command is refused
+    ///   with `SenderNotAllowed` (501) — which is also what an account object id
+    ///   here gets
     /// - Must have sufficient balance/margin for the order
     #[serde(alias = "sa")]
     #[serde(default)]
@@ -1501,7 +1790,9 @@ pub struct SubmitOrderRequest {
     ///
     /// # Format
     /// - Must not be empty (155)
-    /// - Typically alphanumeric strings
+    /// - At most [`MAX_CLIENT_ID_BYTES`](crate::api::MAX_CLIENT_ID_BYTES) bytes (165)
+    /// - Only characters [`is_client_id_char`](crate::api::is_client_id_char) takes:
+    ///   ASCII letters and digits, `.`, `_`, `:` and `-` (177)
     /// - Should be meaningful for client-side tracking
     ///
     /// # Use Cases
@@ -1531,14 +1822,12 @@ pub struct SubmitOrderRequest {
     /// # Features
     /// Conditional orders support:
     /// - Price-based triggers (stop-loss, take-profit)
+    /// - Trailing triggers, by a price amount or a percentage (trailing stops)
     /// - Multiple reference prices (last trade, index, mark)
     /// - Time-based expiration with trigger or cancel actions
     /// - Quantity as a fraction `(0,1]` of the position, at trigger or at submission
     /// - Order-linked activation (dormant until a parent order fills)
     /// - One-cancels-other pairs (a take profit and a stop loss)
-    ///
-    /// Trailing-stop triggers (125) are reserved vocabulary the sequencer
-    /// rejects.
     ///
     /// # Use Cases
     /// - **Stop-loss orders**: Automatically sell when price falls
@@ -1584,7 +1873,7 @@ pub struct SubmitOrderRequest {
 ///
 /// The following fields must be set before calling [`build()`](SubmitOrderRequestBuilder::build):
 /// - **Market**: Trading pair identifier
-/// - **Account**: Account address
+/// - **Account**: the account's [`AccountId`]
 /// - **Side**: Buy or Sell
 /// - **Time in force**: GTC, GTT, IOC, or FOK
 /// - **Order type**: Market or Limit
@@ -1733,7 +2022,7 @@ impl SubmitOrderRequestBuilder {
         self
     }
 
-    /// Sets the account address.
+    /// Sets the account the order is for, by its [`AccountId`].
     ///
     /// **Required field** - Must be set before calling [`build()`](Self::build).
     ///
@@ -1741,6 +2030,8 @@ impl SubmitOrderRequestBuilder {
     ///
     /// * `account` - the account id, `0x` and 64 lower-case hex digits; the
     ///   sequencer refuses any other spelling. An [`AccountId`] converts to it.
+    ///   Not the account's [`AccountObjectId`](crate::core::AccountObjectId), which
+    ///   the sequencer refuses with `SenderNotAllowed` (501).
     ///
     /// # Example
     ///
@@ -2148,6 +2439,11 @@ impl SubmitOrderRequestBuilder {
                     message: "Order type must be specified".to_string(),
                 });
             }
+            OrderType::Liquidation => {
+                return Err(SubmitOrderRequestBuilderError::InvalidConfiguration {
+                    message: "Liquidation orders are placed by the engine only".to_string(),
+                });
+            }
         }
 
         // Validate GTT orders have expiry timestamp
@@ -2167,12 +2463,7 @@ impl SubmitOrderRequestBuilder {
             });
         }
 
-        // the sequencer refuses an empty client order id (error 155)
-        if self.client_order_id.as_deref() == Some("") {
-            return Err(SubmitOrderRequestBuilderError::InvalidConfiguration {
-                message: "client order id cannot be empty".to_string(),
-            });
-        }
+        self.validate_client_order_id()?;
 
         // the sequencer refuses an OCO link naming the order itself (error 159)
         let oco_client_id = self
@@ -2194,6 +2485,21 @@ impl SubmitOrderRequestBuilder {
         }
 
         Ok(())
+    }
+
+    // the sequencer's client order id rules (errors 155, 165 and 177)
+    fn validate_client_order_id(&self) -> Result<(), SubmitOrderRequestBuilderError> {
+        let Some(id) = self.client_order_id.as_deref() else {
+            return Ok(());
+        };
+        let message = if id.is_empty() {
+            "client order id cannot be empty".to_string()
+        } else if let Some(broken) = ClientIdError::all(id).next() {
+            format!("client order id: {broken}")
+        } else {
+            return Ok(());
+        };
+        return Err(SubmitOrderRequestBuilderError::InvalidConfiguration { message });
     }
 
     // the sequencer's close-on-trigger rules (errors 151 to 154)
@@ -2229,7 +2535,7 @@ impl SubmitOrderRequestBuilder {
     /// - Market orders have a price specified
     /// - GTT orders are missing an expiry timestamp
     /// - Order type is Unspecified
-    /// - The client order id is the empty string
+    /// - The client order id is the empty string, or breaks a [`ClientIdError`] rule
     /// - The conditional's OCO link names the order's own client order id
     /// - A close-on-trigger conditional rides on an order that is not reduce-only,
     ///   or is post-only, fill-or-kill or good-till-time
@@ -2694,13 +3000,10 @@ impl ConditionalExpiry {
 ///
 /// This builder provides a type-safe way to construct conditional orders with proper
 /// validation of required fields and configuration constraints. It supports:
-/// - Price-based triggers (rises above/falls below)
+/// - Price-based and trailing triggers (rises above/falls below) — see [`Trigger`]
 /// - Order-linked activation (bracket orders)
 /// - Flexible quantity specifications
 /// - Optional expiry configuration
-///
-/// It will also build a trailing-stop trigger, but the sequencer rejects it
-/// (125) — see [`Trigger`].
 ///
 /// # Required Fields
 ///
@@ -3235,9 +3538,10 @@ impl ConditionalBuilder {
     /// - Any required field is missing (trigger_condition, trigger, reference_price)
     /// - Order linking is used without fill quantity
     /// - Both OCO client ID and order ID are specified
-    /// - The OCO client ID is the empty string
+    /// - The OCO client ID is the empty string, or breaks a [`ClientIdError`] rule
     /// - Both activation client ID and order ID are specified
-    /// - The activation client ID is the empty string
+    /// - The activation client ID is the empty string, or breaks a [`ClientIdError`]
+    ///   rule
     ///
     /// # Example
     ///
@@ -3295,19 +3599,16 @@ impl ConditionalBuilder {
             });
         }
 
-        // the sequencer refuses an empty parent client order id (error 156)
-        if self.order_linked_activation_client_order_id.as_deref() == Some("") {
-            return Err(ConditionalBuilderError::InvalidConfiguration {
-                message: "Order linked activation client ID cannot be empty".to_string(),
-            });
-        }
-
-        // the sequencer refuses an empty OCO client order id (error 158)
-        if self.oco_order_link_client_order_id.as_deref() == Some("") {
-            return Err(ConditionalBuilderError::InvalidConfiguration {
-                message: "OCO client order ID cannot be empty".to_string(),
-            });
-        }
+        // the sequencer's rules for a parent client order id (errors 156, 166, 178)
+        // and an OCO client order id (errors 158, 167, 179)
+        validate_link_client_id(
+            "Order linked activation client ID",
+            self.order_linked_activation_client_order_id.as_deref(),
+        )?;
+        validate_link_client_id(
+            "OCO client order ID",
+            self.oco_order_link_client_order_id.as_deref(),
+        )?;
 
         Ok(Conditional {
             trigger_condition,
@@ -3323,6 +3624,21 @@ impl ConditionalBuilder {
             close_on_trigger: self.close_on_trigger,
         })
     }
+}
+
+// `label` names the link in the message; an absent id breaks no rule
+fn validate_link_client_id(label: &str, id: Option<&str>) -> Result<(), ConditionalBuilderError> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let message = if id.is_empty() {
+        format!("{label} cannot be empty")
+    } else if let Some(broken) = ClientIdError::all(id).next() {
+        format!("{label}: {broken}")
+    } else {
+        return Ok(());
+    };
+    return Err(ConditionalBuilderError::InvalidConfiguration { message });
 }
 
 impl Conditional {
@@ -3365,6 +3681,10 @@ impl Trigger {
 /// order and far inside the range the renderer covers.
 pub const MAX_EXPIRY_TIMESTAMP_MS: u128 = 32_503_680_000_000;
 
+/// The most decimal places a trailing percentage may carry: a whole number of
+/// basis points (`0.0001` is 0.01%), which is what the sequencer trails by.
+pub const MAX_TRAILING_PERCENTAGE_DECIMAL_PLACES: u32 = 4;
+
 impl SubmitOrderRequest {
     /// Create a new SubmitOrderRequestBuilder
     pub fn builder() -> SubmitOrderRequestBuilder {
@@ -3375,7 +3695,7 @@ impl SubmitOrderRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::ReferencePrice;
+    use crate::{api::MAX_CLIENT_ID_BYTES, common::ReferencePrice};
 
     const ACCOUNT_ID: &str = "0x123";
     const MARKET1_MARKET_ID: &str = "0x1";
@@ -3528,6 +3848,28 @@ mod tests {
                 assert!(message.contains("Limit orders require a limit price"));
             }
             _ => panic!("Expected invalid configuration error"),
+        }
+    }
+
+    // only the engine places liquidation orders, so the builder refuses one even
+    // priced like a valid limit order
+    #[test]
+    fn test_submit_order_request_builder_liquidation_order() {
+        let result = SubmitOrderRequest::builder()
+            .market(MARKET1_MARKET_ID)
+            .account(ACCOUNT_ID)
+            .sell()
+            .order_type(OrderType::Liquidation)
+            .limit_price("50000.00")
+            .quantity("0.1")
+            .immediate_or_cancel()
+            .build();
+
+        match result.unwrap_err() {
+            SubmitOrderRequestBuilderError::InvalidConfiguration { message } => {
+                assert_eq!(message, "Liquidation orders are placed by the engine only");
+            }
+            other => panic!("Expected invalid configuration error, got {other:?}"),
         }
     }
 
@@ -3690,6 +4032,88 @@ mod tests {
             }
             other => panic!("expected an invalid configuration, got {other:?}"),
         }
+    }
+
+    // ── client id length and characters ───────────────────────────────────
+
+    fn order_named(client_order_id: &str) -> SubmitOrderRequestBuilder {
+        return SubmitOrderRequest::builder()
+            .market(MARKET1_MARKET_ID)
+            .account(ACCOUNT_ID)
+            .buy()
+            .limit_order("50000.00")
+            .quantity("0.1")
+            .good_till_cancel()
+            .client_order_id(client_order_id);
+    }
+
+    fn stop() -> ConditionalBuilder {
+        return Conditional::builder()
+            .falls_below()
+            .trigger(Trigger::price("49000.00"))
+            .mark_price()
+            .absolute_quantity("0.1");
+    }
+
+    fn conditional_refusal(builder: ConditionalBuilder) -> String {
+        return match builder.build() {
+            Err(ConditionalBuilderError::InvalidConfiguration { message }) => message,
+            other => panic!("expected an invalid configuration, got {other:?}"),
+        };
+    }
+
+    #[test]
+    fn the_builder_takes_the_longest_client_order_id_of_allowed_characters() {
+        for id in ["AZaz09._:-".to_string(), "a".repeat(MAX_CLIENT_ID_BYTES)] {
+            assert!(order_named(&id).build().is_ok(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn the_builder_refuses_a_client_order_id_the_sequencer_refuses() {
+        assert_eq!(
+            refusal(order_named(&"a".repeat(MAX_CLIENT_ID_BYTES + 1))),
+            "client order id: 129 bytes, at most 128"
+        );
+        assert_eq!(
+            refusal(order_named("a\0b")),
+            "client order id: '\\0' at byte 1, allowed A-Z a-z 0-9 . _ : -"
+        );
+    }
+
+    #[test]
+    fn the_conditional_builder_takes_the_longest_link_client_ids_of_allowed_characters() {
+        let longest = "a".repeat(MAX_CLIENT_ID_BYTES);
+
+        assert!(stop().oco_link_client_id(&*longest).build().is_ok());
+        assert!(
+            stop()
+                .order_linked_activation_client_id(&*longest, "1.0")
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_conditional_builder_refuses_link_client_ids_the_sequencer_refuses() {
+        let too_long = "a".repeat(MAX_CLIENT_ID_BYTES + 1);
+
+        assert_eq!(
+            conditional_refusal(stop().order_linked_activation_client_id(&*too_long, "1.0")),
+            "Order linked activation client ID: 129 bytes, at most 128"
+        );
+        assert_eq!(
+            conditional_refusal(stop().order_linked_activation_client_id("entry 1", "1.0")),
+            "Order linked activation client ID: ' ' at byte 5, allowed A-Z a-z 0-9 . _ : -"
+        );
+        assert_eq!(
+            conditional_refusal(stop().oco_link_client_id(&*too_long)),
+            "OCO client order ID: 129 bytes, at most 128"
+        );
+        assert_eq!(
+            conditional_refusal(stop().oco_link_client_id("tp\u{202e}")),
+            "OCO client order ID: '\\u{202e}' at byte 2, allowed A-Z a-z 0-9 . _ : -"
+        );
     }
 
     // ── oco link ──────────────────────────────────────────────────────────
@@ -3994,5 +4418,375 @@ mod tests {
                 .expect("must be a representable instant");
 
         assert_eq!(dt.to_rfc3339(), "3000-01-01T00:00:00+00:00");
+    }
+
+    // ── decoding a conditional ────────────────────────────────────────────
+
+    /// a falls-below mark conditional of `fields`, sent as JSON with its keys in
+    /// the order written
+    fn decode(fields: &str) -> Result<Conditional, String> {
+        let body =
+            format!(r#"{{"trigger_condition":"FallsBelow","reference_price":"Mark",{fields}}}"#);
+        return json::from_str::<Conditional>(&body).map_err(|e| e.to_string());
+    }
+
+    /// what [`decode`] makes of `fields`, written back as JSON
+    fn reencoded(fields: &str) -> String {
+        let conditional = decode(fields).unwrap_or_else(|e| panic!("{fields}: {e}"));
+        return json::to_string(&conditional).unwrap();
+    }
+
+    /// [`decode`] refuses `fields`, for a reason that starts with `reason`
+    fn assert_refused(fields: &str, reason: &str) {
+        let refusal = decode(fields).expect_err(fields);
+        assert!(refusal.starts_with(reason), "{fields}: {refusal}");
+    }
+
+    #[test]
+    fn a_conditional_names_exactly_one_trigger() {
+        assert_refused(
+            r#""quantity":"0.1""#,
+            &ConditionalDecodeError::NoTrigger.to_string(),
+        );
+        assert_refused(
+            r#""trigger_percentage_trailing_distance":"0.05","trigger_price":"45000.00""#,
+            &ConditionalDecodeError::ManyTriggers(vec![
+                "trigger_price",
+                "trigger_percentage_trailing_distance",
+            ])
+            .to_string(),
+        );
+        assert_refused(
+            r#""tntd":"500.00","tptd":"0.05","tp":"45000.00""#,
+            &ConditionalDecodeError::ManyTriggers(vec![
+                "trigger_price",
+                "trigger_numeric_trailing_distance",
+                "trigger_percentage_trailing_distance",
+            ])
+            .to_string(),
+        );
+        assert_refused(
+            r#""tp":"45000.00","trigger_price":"46000.00""#,
+            "duplicate field `trigger_price`",
+        );
+        // the same value twice is refused all the same
+        assert_refused(
+            r#""tp":"45000.00","trigger_price":"45000.00""#,
+            "duplicate field `trigger_price`",
+        );
+        // a trigger key sent as null is not sent, which leaves none
+        assert_refused(
+            r#""trigger_price":null,"quantity":"0.1""#,
+            &ConditionalDecodeError::NoTrigger.to_string(),
+        );
+    }
+
+    #[test]
+    fn a_conditional_names_at_most_one_quantity() {
+        assert_refused(
+            r#""trigger_price":"45000.00","quantity":"0.1","qppat":"0.5""#,
+            &ConditionalDecodeError::ManyQuantities(vec![
+                "quantity",
+                "quantity_percentage_of_position_at_trigger",
+            ])
+            .to_string(),
+        );
+        assert_refused(
+            r#""trigger_price":"45000.00","qol":null,"qfol":null"#,
+            &ConditionalDecodeError::ManyQuantities(vec![
+                "quantity_order_link",
+                "quantity_filled_order_link",
+            ])
+            .to_string(),
+        );
+        // serde_json names the number by its arbitrary_precision feature, which
+        // the workspace build unifies on and this crate alone does not: "number"
+        // there, "floating point `0.1`" here. what both say is checked
+        let refusal = decode(r#""trigger_price":"45000.00","quantity":0.1"#)
+            .expect_err("a quantity sent as a number is refused");
+        assert!(
+            refusal.starts_with("invalid type: ") && refusal.contains(", expected a string"),
+            "{refusal}"
+        );
+
+        let no_quantity = decode(r#""trigger_price":"45000.00""#).expect("no quantity decodes");
+        assert!(no_quantity.quantity.is_none());
+        let order_link = decode(r#""trigger_price":"45000.00","qol":null"#)
+            .expect("an order-link quantity alone decodes");
+        assert!(matches!(order_link.quantity, Some(Quantity::OrderLink)));
+    }
+
+    #[test]
+    fn a_conditional_expiry_takes_both_keys() {
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_timestamp":"4102444800000""#,
+            &ConditionalDecodeError::ExpiryTimestampAlone.to_string(),
+        );
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_trigger":true"#,
+            &ConditionalDecodeError::ExpiryTriggerAlone.to_string(),
+        );
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_timestamp":"4102444800000","expiry_trigger":"true""#,
+            r#"invalid type: string "true", expected a boolean"#,
+        );
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_timestamp":"4102444800000","e":"4102444800001","expiry_trigger":true"#,
+            "duplicate field `expiry_timestamp`",
+        );
+        // a key sent as null is not sent, so the other stands alone
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_timestamp":null,"expiry_trigger":true"#,
+            &ConditionalDecodeError::ExpiryTriggerAlone.to_string(),
+        );
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_timestamp":"4102444800000","expiry_trigger":null"#,
+            &ConditionalDecodeError::ExpiryTimestampAlone.to_string(),
+        );
+        // an empty timestamp is no null: it is refused, whatever the flag
+        assert_refused(
+            r#""trigger_price":"45000.00","expiry_timestamp":"","expiry_trigger":false"#,
+            "cannot parse integer from empty string",
+        );
+
+        let lone_false = decode(r#""trigger_price":"45000.00","expiry_trigger":false"#)
+            .expect("a lone expiry_trigger of false decodes");
+        assert!(lone_false.expiry.is_none());
+    }
+
+    // a key sent as null decodes as the conditional without it, so a client may
+    // write every optional key. the order-link quantities, whose value is null,
+    // give way to any other quantity
+    #[test]
+    fn a_key_sent_as_null_is_a_key_not_sent() {
+        for (with_nulls, same_as) in [
+            (
+                r#""trigger_price":"45000.00","quantity":"0.1","expiry_timestamp":null,"expiry_trigger":null"#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":"0.1","expiry_trigger":null"#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":"0.1","expiry_timestamp":null"#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":"0.1","expiry_timestamp":null,"expiry_trigger":false"#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","trigger_numeric_trailing_distance":null,"trigger_percentage_trailing_distance":null,"quantity":"0.1""#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":null,"trigger_numeric_trailing_distance":null,"trigger_percentage_trailing_distance":"0.05","quantity":"0.1""#,
+                r#""trigger_percentage_trailing_distance":"0.05","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":"0.1","quantity_percentage_of_position_at_trigger":null,"quantity_percentage_of_position_at_submission":null"#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":null,"quantity_percentage_of_position_at_trigger":"0.5""#,
+                r#""trigger_price":"45000.00","quantity_percentage_of_position_at_trigger":"0.5""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":null"#,
+                r#""trigger_price":"45000.00""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity":"0.1","quantity_order_link":null,"quantity_filled_order_link":null"#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+            (
+                r#""trigger_price":"45000.00","quantity_order_link":null,"quantity":"0.1""#,
+                r#""trigger_price":"45000.00","quantity":"0.1""#,
+            ),
+        ] {
+            assert_eq!(reencoded(with_nulls), reencoded(same_as), "{with_nulls}");
+        }
+    }
+
+    // order ids and an expiry timestamp decode from a string or a number, and
+    // an order id from null as none
+    #[test]
+    fn ids_and_the_expiry_timestamp_decode_from_a_string_or_a_number() {
+        for fields in [
+            r#""trigger_price":"45000.00","expiry_timestamp":"4102444800000","expiry_trigger":false,"order_linked_activation_order_id":"7","oco_order_link_order_id":"9""#,
+            r#""trigger_price":"45000.00","expiry_timestamp":4102444800000,"expiry_trigger":false,"order_linked_activation_order_id":7,"oco_order_link_order_id":9"#,
+        ] {
+            let conditional = decode(fields).unwrap_or_else(|e| panic!("{fields}: {e}"));
+            assert!(
+                matches!(
+                    conditional.expiry,
+                    Some(ConditionalExpiry {
+                        timestamp: 4_102_444_800_000,
+                        trigger: false
+                    })
+                ),
+                "{fields}"
+            );
+            assert_eq!(
+                (
+                    conditional.order_linked_activation_order_id,
+                    conditional.oco_order_link_order_id
+                ),
+                (Some(7), Some(9)),
+                "{fields}"
+            );
+        }
+
+        let unlinked = decode(
+            r#""trigger_price":"45000.00","order_linked_activation_order_id":null,"oco_order_link_order_id":null"#,
+        )
+        .expect("null order ids decode");
+        assert_eq!(
+            (
+                unlinked.order_linked_activation_order_id,
+                unlinked.oco_order_link_order_id
+            ),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_still_ignored() {
+        assert_eq!(
+            reencoded(r#""trigger_price":"45000.00","quantity":"0.1","note":{"any":[1]}"#),
+            reencoded(r#""trigger_price":"45000.00","quantity":"0.1""#)
+        );
+    }
+
+    /// one trigger of each kind. the match stops building when a kind is added,
+    /// until it is listed here and `ConditionalKeys` decodes it
+    fn every_trigger() -> [Trigger; 3] {
+        let every = [
+            Trigger::Price("45000.00".to_string()),
+            Trigger::NumericTrailingDistance("500.00".to_string()),
+            Trigger::PercentageTrailingDistance("0.05".to_string()),
+        ];
+        for trigger in &every {
+            match trigger {
+                Trigger::Price(_)
+                | Trigger::NumericTrailingDistance(_)
+                | Trigger::PercentageTrailingDistance(_) => {}
+            }
+        }
+        return every;
+    }
+
+    /// no quantity, then one of each kind, held to the list as [`every_trigger`] is
+    fn every_quantity() -> [Option<Quantity>; 6] {
+        let every = [
+            None,
+            Some(Quantity::Absolute("0.1".to_string())),
+            Some(Quantity::PercentageOfPositionAtTrigger("0.5".to_string())),
+            Some(Quantity::PercentageOfPositionAtSubmission(
+                "0.25".to_string(),
+            )),
+            Some(Quantity::OrderLink),
+            Some(Quantity::FilledOrderLink),
+        ];
+        for quantity in every.iter().flatten() {
+            match quantity {
+                Quantity::Absolute(_)
+                | Quantity::PercentageOfPositionAtTrigger(_)
+                | Quantity::PercentageOfPositionAtSubmission(_)
+                | Quantity::OrderLink
+                | Quantity::FilledOrderLink => {}
+            }
+        }
+        return every;
+    }
+
+    /// a falls-below mark conditional, its links and close on trigger all set or
+    /// all unset
+    fn conditional_of(
+        trigger: Trigger,
+        quantity: Option<Quantity>,
+        expiry: Option<ConditionalExpiry>,
+        linked: bool,
+    ) -> Conditional {
+        return Conditional {
+            trigger_condition: TriggerCondition::FallsBelow,
+            trigger,
+            reference_price: ReferencePrice::Mark,
+            expiry,
+            quantity,
+            order_linked_activation_client_order_id: linked.then(|| "parent".to_string()),
+            order_linked_activation_order_id: linked.then_some(7),
+            order_linked_activation_fill_quantity: linked.then(|| "0.5".to_string()),
+            oco_order_link_client_order_id: linked.then(|| "tp".to_string()),
+            oco_order_link_order_id: linked.then_some(9),
+            close_on_trigger: linked,
+        };
+    }
+
+    // what the SDK writes decodes to what it wrote, for every trigger, quantity
+    // and expiry, links set and unset
+    #[test]
+    fn every_conditional_the_sdk_writes_decodes_as_written() {
+        let expiries = [
+            None,
+            Some(ConditionalExpiry::trigger_at(4_102_444_800_000)),
+            Some(ConditionalExpiry::cancel_at(4_102_444_800_000)),
+        ];
+        for trigger in every_trigger() {
+            for quantity in every_quantity() {
+                for expiry in &expiries {
+                    for linked in [false, true] {
+                        let conditional = conditional_of(
+                            trigger.clone(),
+                            quantity.clone(),
+                            expiry.clone(),
+                            linked,
+                        );
+                        let written = json::to_string(&conditional).unwrap();
+                        let decoded: Conditional =
+                            json::from_str(&written).unwrap_or_else(|e| panic!("{written}: {e}"));
+                        assert_eq!(json::to_string(&decoded).unwrap(), written);
+                    }
+                }
+            }
+        }
+    }
+
+    // every compact key decodes as its long one: ten in one conditional, written
+    // back in long keys exactly, then the rest one at a time, each beside a price
+    // trigger unless it is one
+    #[test]
+    fn every_compact_key_decodes_as_its_long_one() {
+        let long = r#"{"trigger_condition":"FallsBelow","trigger_price":"45000.00","reference_price":"Mark","expiry_timestamp":"4102444800000","expiry_trigger":true,"quantity":"0.1","order_linked_activation_client_order_id":"parent","order_linked_activation_fill_quantity":"0.5","oco_order_link_client_order_id":"tp","close_on_trigger":true}"#;
+        let compact = r#"{"t":"FallsBelow","tp":"45000.00","rp":"Mark","e":"4102444800000","et":true,"q":"0.1","olcid":"parent","olq":"0.5","ococid":"tp","cot":true}"#;
+        let decoded: Conditional = json::from_str(compact).expect("the compact keys decode");
+        assert_eq!(json::to_string(&decoded).unwrap(), long);
+
+        for (compact, long, value) in [
+            ("tntd", "trigger_numeric_trailing_distance", r#""500.00""#),
+            ("tptd", "trigger_percentage_trailing_distance", r#""0.05""#),
+            (
+                "qppat",
+                "quantity_percentage_of_position_at_trigger",
+                r#""0.5""#,
+            ),
+            (
+                "qppas",
+                "quantity_percentage_of_position_at_submission",
+                r#""0.25""#,
+            ),
+            ("qol", "quantity_order_link", "null"),
+            ("qfol", "quantity_filled_order_link", "null"),
+            ("oloid", "order_linked_activation_order_id", r#""7""#),
+            ("ocooid", "oco_order_link_order_id", r#""9""#),
+        ] {
+            let beside = match long.starts_with("trigger_") {
+                true => "",
+                false => r#""trigger_price":"45000.00","#,
+            };
+            let as_sent = |key: &str| reencoded(&format!(r#"{beside}"{key}":{value}"#));
+            assert_eq!(as_sent(compact), as_sent(long), "{compact}");
+        }
     }
 }

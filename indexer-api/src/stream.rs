@@ -172,8 +172,11 @@ pub enum Topic {
     Deposits(Accounts),
     /// Withdrawals debited from the given accounts.
     Withdrawals(Accounts),
-    /// Liquidations triggered on the given accounts.
+    /// Liquidation rounds on the given accounts, one event per market of a round.
     Liquidations(Accounts),
+    /// Account events feed entries (deposits, withdrawal steps, finished liquidations) of the
+    /// given accounts.
+    AccountEvents(Accounts),
 }
 
 impl Topic {
@@ -223,6 +226,7 @@ impl Topic {
             Topic::Deposits(a) => f.deposits_account_ids.extend(a.0),
             Topic::Withdrawals(a) => f.withdrawals_account_ids.extend(a.0),
             Topic::Liquidations(a) => f.liquidations_account_ids.extend(a.0),
+            Topic::AccountEvents(a) => f.account_events_account_ids.extend(a.0),
         }
     }
 }
@@ -279,6 +283,8 @@ struct Filters {
     withdrawals_account_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     liquidations_account_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    account_events_account_ids: Vec<String>,
 }
 
 impl Filters {
@@ -740,8 +746,9 @@ fn deserialize_event_data(event_name: &str, raw: Value) -> Result<StreamEventDat
         "fundingrate" | "funding_rate" | "fundingrates" | "funding_rates" => {
             json::from_value(raw).map(StreamEventData::FundingRate)
         }
-        "liquidationtriggered" | "liquidation_triggered" => {
-            json::from_value(raw).map(StreamEventData::LiquidationTriggered)
+        "liquidation" | "liquidations" => json::from_value(raw).map(StreamEventData::Liquidation),
+        "accountevent" | "account_event" | "accountevents" | "account_events" => {
+            json::from_value(raw).map(StreamEventData::AccountEvent)
         }
         "heartbeat" => Ok(StreamEventData::Heartbeat),
         "connectionaborted" | "connection_aborted" => {
@@ -802,8 +809,11 @@ pub enum StreamEventData {
     /// Funding rate of one market at one estimator crank: an estimate or a settlement
     FundingRate(FundingRate),
 
-    /// Liquidation triggered for an account across one or more positions
-    LiquidationTriggered(LiquidationTriggered),
+    /// One market of one liquidation round (`Liquidation`)
+    Liquidation(Liquidation),
+
+    /// One entry of the account events feed (`AccountEvent`)
+    AccountEvent(AccountEventEnvelope),
 
     /// Server-emitted liveness signal (sent when the connection was opened with `heartbeat=true`)
     Heartbeat,
@@ -873,16 +883,31 @@ pub struct OrderUpdate {
     /// Empty when served by an indexer predating the field
     #[serde(default, alias = "a")]
     pub account_id: String,
+    #[serde(alias = "m")]
+    pub market_id: String,
+    #[serde(alias = "fq")]
+    pub filled_quantity: Decimal,
     #[serde(alias = "rq")]
     pub remaining_quantity: Decimal,
     #[serde(alias = "sq")]
     pub stopped_quantity: Decimal,
+    #[serde(alias = "afp")]
+    pub average_filled_price: Decimal,
+    #[serde(alias = "ov")]
+    pub order_value: Option<Decimal>,
+    #[serde(alias = "fov")]
+    pub filled_order_value: Decimal,
     #[serde(alias = "ua_ms")]
     pub updated_at_ms: u64,
     #[serde(alias = "st")]
     pub status: OrderStatus,
     #[serde(alias = "er")]
     pub error: Option<OrderError>,
+    /// The sequencer transaction that updated the order. An update at block start (a
+    /// conditional trigger, say) carries the block-start hash, which blocks with the same
+    /// checkpoints share, so it does not identify one block.
+    #[serde(alias = "stx")]
+    pub sequencer_tx_hash: String,
 }
 
 /// Terminal-lifecycle event covering one or more orders (`OrderTerminated`).
@@ -896,12 +921,19 @@ pub struct OrderTerminated {
     /// predating the field
     #[serde(default, alias = "a")]
     pub account_ids: Vec<String>,
+    #[serde(alias = "m")]
+    pub market_id: String,
     #[serde(alias = "ua_ms")]
     pub updated_at_ms: u64,
     #[serde(alias = "st")]
     pub status: OrderStatus,
     #[serde(alias = "cs")]
     pub conditional_status: Option<ConditionalStatus>,
+    /// The sequencer transaction that terminated the orders. A termination at block start (an
+    /// expiry, say) carries the block-start hash, which blocks with the same checkpoints share,
+    /// so it does not identify one block.
+    #[serde(alias = "stx")]
+    pub sequencer_tx_hash: String,
 }
 
 /// Retirement of a position the exchange dropped before any trade opened it
@@ -929,34 +961,6 @@ pub struct ConnectionAborted {
     pub message: String,
 }
 
-/// Liquidation-triggered event (`LiquidationTriggered`) covering one account's positions.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LiquidationTriggered {
-    #[serde(alias = "i")]
-    pub liquidation_id: i64,
-    #[serde(alias = "a")]
-    pub account_id: String,
-    #[serde(alias = "li")]
-    pub liquidator_id: String,
-    #[serde(alias = "ps")]
-    pub positions: Vec<LiquidationPosition>,
-    #[serde(alias = "ca_ms")]
-    pub created_at_ms: u64,
-}
-
-/// A single position entry within a [`LiquidationTriggered`] event.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LiquidationPosition {
-    #[serde(alias = "m")]
-    pub market_id: String,
-    #[serde(alias = "lps")]
-    pub liquidated_position_size: Decimal,
-    #[serde(alias = "tid")]
-    pub trade_id: Option<i64>,
-    #[serde(alias = "st")]
-    pub status: LiquidationStatus,
-}
-
 /// Funding-rate event (`FundingRate`): the rate of one market at one crank of its estimator,
 /// with the estimator parameters that produced it.
 ///
@@ -965,8 +969,9 @@ pub struct LiquidationPosition {
 /// market's funding source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FundingRate {
-    #[serde(alias = "txd")]
-    pub tx_digest: String,
+    /// The IOTA transaction of the crank
+    #[serde(alias = "sltx")]
+    pub settlement_tx_hash: String,
     #[serde(alias = "i")]
     pub id: String,
     #[serde(alias = "m")]
@@ -977,6 +982,9 @@ pub struct FundingRate {
     pub premium_average: Decimal,
     #[serde(alias = "cp")]
     pub corrected_premium: Decimal,
+    /// The index price that the crank used
+    #[serde(alias = "ip")]
+    pub index_price: Decimal,
     /// The estimate of a coming settlement, or the settlement itself
     #[serde(alias = "st")]
     pub status: FundingRateStatus,
@@ -1039,6 +1047,8 @@ pub struct StreamPriceLevel(pub Decimal, pub Option<Decimal>);
 
 #[cfg(test)]
 mod tests {
+    use rust_decimal_macros::dec;
+
     use super::*;
 
     #[test]
@@ -1200,19 +1210,20 @@ mod tests {
 
     #[test]
     fn decodes_a_funding_rate_estimate() {
-        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"FundingRate","d":{"txd":"0xtx","i":"0001","m":"0xbtc","fr":"0.0001","pa":"0.0002","cp":"0.0003","st":{"Estimated":{"nft_ms":4102444800000}},"imn":"1000","sf_ms":3600000,"wlf":8,"ir":"0.00001","dl":null,"ub":"0.05","ott_ms":null,"ca_ms":1783382400500}}"#;
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"FundingRate","d":{"sltx":"0xtx","i":"0001","m":"0xbtc","fr":"0.0001","pa":"0.0002","cp":"0.0003","ip":"61250.5","st":{"Estimated":{"nft_ms":4102444800000}},"imn":"1000","sf_ms":3600000,"wlf":8,"ir":"0.00001","dl":null,"ub":"0.05","ott_ms":null,"ca_ms":1783382400500}}"#;
         let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
             panic!("expected a data event");
         };
         let StreamEventData::FundingRate(rate) = event.data else {
             panic!("expected a funding rate, got {:?}", event.data);
         };
-        assert_eq!(rate.tx_digest, "0xtx");
+        assert_eq!(rate.settlement_tx_hash, "0xtx");
         assert_eq!(rate.id, "0001");
         assert_eq!(rate.market_id, "0xbtc");
         assert_eq!(rate.funding_rate.to_string(), "0.0001");
         assert_eq!(rate.premium_average.to_string(), "0.0002");
         assert_eq!(rate.corrected_premium.to_string(), "0.0003");
+        assert_eq!(rate.index_price.to_string(), "61250.5");
         assert_eq!(
             rate.status,
             FundingRateStatus::Estimated(FundingEstimate {
@@ -1237,7 +1248,7 @@ mod tests {
 
     #[test]
     fn decodes_a_funding_rate_settlement() {
-        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"FundingRate","d":{"txd":"0xtx","i":"0001","m":"0xbtc","fr":"0.0001","pa":"0.0002","cp":"0.0003","st":{"Settled":{"sl_ms":1783382400000}},"imn":"1000","sf_ms":null,"wlf":null,"ir":null,"dl":null,"ub":null,"ott_ms":null,"ca_ms":1783382400500}}"#;
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"FundingRate","d":{"sltx":"0xtx","i":"0001","m":"0xbtc","fr":"0.0001","pa":"0.0002","cp":"0.0003","ip":"61250.5","st":{"Settled":{"sl_ms":1783382400000}},"imn":"1000","sf_ms":null,"wlf":null,"ir":null,"dl":null,"ub":null,"ott_ms":null,"ca_ms":1783382400500}}"#;
         let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
             panic!("expected a data event");
         };
@@ -1254,7 +1265,7 @@ mod tests {
 
     #[test]
     fn decodes_an_account_event_of_an_unregistered_account() {
-        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Account","d":{"sv":"9","i":"0xacc","oid":"0xobj","ca_ms":1792003084156,"rga_ms":null,"ua_ms":1792003735927,"a":null,"ai":null,"as":"0x2::usdc::USDC","rp":"0","sb":[{"as":"0x2::usdc::USDC","b":"7"}],"cd":true,"cw":true,"ct":true,"idle":true,"irle":false,"iwse":true,"ois":false,"cwc":0,"cwt":"0","awcda":true,"acwda":false,"mft":0,"tft":0,"dt":0}}"#;
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Account","d":{"sv":"9","i":"0xacc","oid":"0xobj","ca_ms":1792003084156,"rga_ms":null,"ua_ms":1792003735927,"a":null,"ai":null,"as":"0x2::usdc::USDC","rp":"0","sb":[{"as":"0x2::usdc::USDC","b":"7"}],"cd":true,"cw":true,"ct":true,"idle":true,"irle":false,"iwse":true,"ois":false,"cwc":0,"cwt":"0","awcda":true,"acwda":false}}"#;
         let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
             panic!("expected a data event");
         };
@@ -1274,6 +1285,308 @@ mod tests {
         };
         assert_eq!(balance.asset_id, "0x2::usdc::USDC");
         assert_eq!(balance.balance.to_string(), "7");
+    }
+
+    #[test]
+    fn decodes_the_margin_totals_of_an_account_event_in_their_short_form() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Account","d":{"sv":"9","i":"0xacc","oid":"0xobj","ca_ms":1792003084156,"rga_ms":1792003084156,"ua_ms":1792003735927,"a":"0xowner","ai":"3","as":"0x2::usdc::USDC","rp":"0","e":"10250","ec":"10250","ei":"0","pmn":"30000","pmnc":"30000","pmni":"0","mm":"1025","mmu":"0.1","sb":[],"cd":true,"cw":true,"ct":true,"idle":false,"irle":false,"iwse":false,"ois":false,"cwc":0,"cwt":"0","awcda":false,"acwda":false,"fs":[]}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        let StreamEventData::Account(account) = event.data else {
+            panic!("expected an account, got {:?}", event.data);
+        };
+        assert_eq!(account.equity_cross, Some(dec!(10250)));
+        assert_eq!(account.equity_isolated, Some(dec!(0)));
+        assert_eq!(account.position_mark_notional, Some(dec!(30000)));
+        assert_eq!(account.position_mark_notional_cross, Some(dec!(30000)));
+        assert_eq!(account.position_mark_notional_isolated, Some(dec!(0)));
+        assert_eq!(account.maintenance_margin, Some(dec!(1025)));
+        assert_eq!(account.maintenance_margin_usage, Some(dec!(0.1)));
+    }
+
+    #[test]
+    fn subscribe_frame_names_the_account_events_accounts() {
+        let topics = [Topic::AccountEvents(Accounts::new(["0x1", "0x2"]))];
+        let v: Value = json::from_str(&build_subscribe_frame("feed", topics).unwrap()).unwrap();
+        assert_eq!(
+            v["d"]["account_events_account_ids"],
+            json::json!(["0x1", "0x2"])
+        );
+    }
+
+    #[test]
+    fn decodes_a_liquidation_event_in_its_short_form() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Liquidation","d":{"i":13,"m":"0xbtc","a":"0xacc","mg":"Isolated","tr":"Requested","rb":"0xreq","mp":"61250.5","co":[],"cco":["77"],"pb":{"d":"Long","s":"2.5","r":7},"pa":{"d":null,"s":"0","r":8},"oc":"Takeover","od":{"rs":"Backstop","li":"0xliq","tid":834604724,"s":"2.5","p":"61200","b":"12.5"},"tids":[834604724],"ca_ms":1783382400500,"stx":"0xstx"}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::Liquidation(Liquidation {
+                node_state_version: String::new(),
+                liquidation_id: 13,
+                market_id: "0xbtc".to_string(),
+                account_id: "0xacc".to_string(),
+                margin_group: Some(LiquidationMarginGroup::Isolated),
+                trigger: LiquidationTrigger::Requested,
+                requested_by: Some("0xreq".to_string()),
+                mark_price: Some(dec!(61250.5)),
+                cancelled_order_ids: Some(vec![]),
+                cancelled_conditional_ids: Some(vec!["77".to_string()]),
+                position_before: Some(LiquidatedPosition {
+                    direction: Some(Direction::Long),
+                    size: dec!(2.5),
+                    revision: 7,
+                }),
+                position_after: Some(LiquidatedPosition {
+                    direction: None,
+                    size: dec!(0),
+                    revision: 8,
+                }),
+                outcome: LiquidationOutcome::Takeover,
+                outcome_detail: Some(LiquidationOutcomeDetail::Takeover(
+                    LiquidationTakeoverClose {
+                        reason: LiquidationTakeoverReason::Backstop,
+                        liquidator_id: "0xliq".to_string(),
+                        trade_id: 834604724,
+                        size: dec!(2.5),
+                        price: dec!(61200),
+                        buffer: Some(dec!(12.5)),
+                    }
+                )),
+                trade_ids: vec![834604724],
+                created_at_ms: 1783382400500,
+                sequencer_tx_hash: Some("0xstx".to_string()),
+            })
+        );
+    }
+
+    // an isolated position with no open contracts whose pool owes: the fund covers the debt and
+    // nothing trades
+    #[test]
+    fn decodes_a_debt_cover_liquidation_in_its_short_form() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Liquidation","d":{"i":15,"m":"0xeth","a":"0xacc","mg":"Isolated","tr":"IsolatedDebt","rb":null,"mp":"64.12","co":["151","152"],"cco":[],"pb":{"d":null,"s":"0","r":12},"pa":{"d":null,"s":"0","r":12},"oc":"DebtCover","od":{"fu":"0xfund","sf":"0.069228"},"tids":[],"ca_ms":1783382400500,"stx":"0xstx"}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::Liquidation(Liquidation {
+                node_state_version: String::new(),
+                liquidation_id: 15,
+                market_id: "0xeth".to_string(),
+                account_id: "0xacc".to_string(),
+                margin_group: Some(LiquidationMarginGroup::Isolated),
+                trigger: LiquidationTrigger::IsolatedDebt,
+                requested_by: None,
+                mark_price: Some(dec!(64.12)),
+                cancelled_order_ids: Some(vec!["151".to_string(), "152".to_string()]),
+                cancelled_conditional_ids: Some(vec![]),
+                position_before: Some(LiquidatedPosition {
+                    direction: None,
+                    size: dec!(0),
+                    revision: 12,
+                }),
+                position_after: Some(LiquidatedPosition {
+                    direction: None,
+                    size: dec!(0),
+                    revision: 12,
+                }),
+                outcome: LiquidationOutcome::DebtCover,
+                outcome_detail: Some(LiquidationOutcomeDetail::DebtCover(LiquidationDebtCover {
+                    fund: "0xfund".to_string(),
+                    shortfall: dec!(0.069228),
+                })),
+                trade_ids: vec![],
+                created_at_ms: 1783382400500,
+                sequencer_tx_hash: Some("0xstx".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_a_position_frame_with_its_adl_close() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Position","d":{"ai":"0xcpty","m":"0xbtc","i":0,"r":19,"slr":19,"st":"Open","s":"2.5","tv":"4","tt":"242000","d":"Short","rp":"0","rpa":{"tp":"0","tf":"0","fp":"0"},"cv":"1.5","wl":"No","wa":"Partial","av":"1.5","at":"90750"}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        let StreamEventData::Position(position) = event.data else {
+            panic!("expected a position, got {:?}", event.data);
+        };
+        assert_eq!(position.settlement_revision, 19);
+        assert_eq!(position.was_liquidated, Some(WasLiquidated::No));
+        assert_eq!(position.was_closed_by_adl, Some(WasClosedByAdl::Partial));
+        assert_eq!(position.adl_volume, Some(dec!(1.5)));
+        assert_eq!(position.adl_turnover, Some(dec!(90750)));
+    }
+
+    #[test]
+    fn decodes_the_exposure_notional_of_a_position_frame() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Position","d":{"ai":"0xacc","m":"0xbtc","i":0,"r":19,"slr":19,"st":"Open","s":"0.5","tv":"0.5","tt":"40000","d":"Long","rp":"0","rpa":{"tp":"0","tf":"0","fp":"0"},"cv":"0","pv":{"fr":true,"ra_ms":1792003735927,"mp":"80000","hsp":false,"nv":"40000","mnv":"100000","mac":"3000","mao":"500","en":"80150","up":"0","lp":"44000"}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        let StreamEventData::Position(position) = event.data else {
+            panic!("expected a position, got {:?}", event.data);
+        };
+        let Some(live_values) = position.live_values else {
+            panic!("expected live values");
+        };
+        assert_eq!(live_values.exposure_notional, Some(dec!(80150)));
+    }
+
+    #[test]
+    fn decodes_account_events_in_their_short_form() {
+        let rejected = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"WithdrawalRejected","v":1,"d":{"ai":"0xacc","n":5,"ar":"200","s":"Completed","cs":"Failure","ca_ms":1783382400500,"ctx":"0xctx"}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(rejected).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::AccountEvent(AccountEventEnvelope {
+                event_type: AccountEventType::WithdrawalRejected,
+                version: 1,
+                data: AccountEvent::WithdrawalRejected(WithdrawalRejected {
+                    account_id: "0xacc".to_string(),
+                    nonce: 5,
+                    amount_requested: dec!(200),
+                    status: WithdrawalStatus::Completed,
+                    completion_status: Some(WithdrawalCompletionStatus::Failure),
+                    completed_at_ms: 1783382400500,
+                    completion_tx_hash: "0xctx".to_string(),
+                }),
+            })
+        );
+
+        // the stream's deposit frame carries no `sv`, and its `a` is the amount
+        let deposit = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"DepositCompleted","v":1,"d":{"sltx":"0xdep","i":"0001","ai":"0xacc","a":"1000.5","da_ms":1783382400500}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(deposit).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::AccountEvent(AccountEventEnvelope {
+                event_type: AccountEventType::DepositCompleted,
+                version: 1,
+                data: AccountEvent::DepositCompleted(Deposit {
+                    node_state_version: String::new(),
+                    id: "0001".to_string(),
+                    account_id: "0xacc".to_string(),
+                    amount: dec!(1000.5),
+                    settlement_tx_hash: "0xdep".to_string(),
+                    deposited_at_ms: 1783382400500,
+                }),
+            })
+        );
+
+        // the book closed part of an isolated position and the liquidator took over the rest
+        let partial = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"PartialLiquidationCompleted","v":1,"d":{"i":14,"m":"0xbtc","a":"0xacc","pb":{"d":"Long","s":"0.5","r":41},"pa":{"d":null,"s":"0","r":42},"od":{"oid":"834604710","lp":"60900","rq":"0.5","f":"0.4","tids":[834604724],"tk":{"rs":"Backstop","li":"0xliq","tid":834604725,"s":"0.1","p":"60800","b":"2.5"}},"ca_ms":1783382400500,"stx":"0xstx"}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(partial).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::AccountEvent(AccountEventEnvelope {
+                event_type: AccountEventType::PartialLiquidationCompleted,
+                version: 1,
+                data: AccountEvent::PartialLiquidationCompleted(PartialLiquidationCompleted {
+                    liquidation_id: 14,
+                    market_id: "0xbtc".to_string(),
+                    account_id: "0xacc".to_string(),
+                    position_before: Some(LiquidatedPosition {
+                        direction: Some(Direction::Long),
+                        size: dec!(0.5),
+                        revision: 41,
+                    }),
+                    position_after: Some(LiquidatedPosition {
+                        direction: None,
+                        size: dec!(0),
+                        revision: 42,
+                    }),
+                    outcome_detail: LiquidationOnBookClose {
+                        order_id: "834604710".to_string(),
+                        limit_price: dec!(60900),
+                        requested: dec!(0.5),
+                        filled: dec!(0.4),
+                        trade_ids: vec![834604724],
+                        takeover: Some(LiquidationTakeoverClose {
+                            reason: LiquidationTakeoverReason::Backstop,
+                            liquidator_id: "0xliq".to_string(),
+                            trade_id: 834604725,
+                            size: dec!(0.1),
+                            price: dec!(60800),
+                            buffer: Some(dec!(2.5)),
+                        }),
+                    },
+                    created_at_ms: 1783382400500,
+                    sequencer_tx_hash: Some("0xstx".to_string()),
+                }),
+            })
+        );
+
+        // ADL closed the counterparty's whole position; the round states no debt, and its
+        // liquidation has no sequencer transaction
+        let adl = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"PositionAutoDeleveraged","v":1,"d":{"i":15,"m":"0xbtc","a":"0xcpty","tid":834604726,"s":"1.5","p":"60500","mp":null,"ds":null,"pb":{"d":"Short","s":"1.5","r":18},"pa":{"d":null,"s":"0","r":19},"ca_ms":1783382400500,"stx":null}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(adl).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::AccountEvent(AccountEventEnvelope {
+                event_type: AccountEventType::PositionAutoDeleveraged,
+                version: 1,
+                data: AccountEvent::PositionAutoDeleveraged(PositionAutoDeleveraged {
+                    liquidation_id: 15,
+                    market_id: "0xbtc".to_string(),
+                    account_id: "0xcpty".to_string(),
+                    trade_id: 834604726,
+                    size: dec!(1.5),
+                    price: dec!(60500),
+                    mark_price: None,
+                    debt_share: None,
+                    position_before: Some(LiquidatedPosition {
+                        direction: Some(Direction::Short),
+                        size: dec!(1.5),
+                        revision: 18,
+                    }),
+                    position_after: Some(LiquidatedPosition {
+                        direction: None,
+                        size: dec!(0),
+                        revision: 19,
+                    }),
+                    created_at_ms: 1783382400500,
+                    sequencer_tx_hash: None,
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_an_order_update_with_its_fill_state_and_receipt() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"OrderUpdated","d":{"i":"834604701","ci":null,"a":"0xacc","m":"0xbtc","fq":"0.4","rq":"0.1","sq":"0","afp":"61000","ov":"30500","fov":"24400","ua_ms":1783382400500,"st":"Active","er":null,"stx":"0xstx"}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::OrderUpdate(OrderUpdate {
+                id: "834604701".to_string(),
+                client_order_id: None,
+                account_id: "0xacc".to_string(),
+                market_id: "0xbtc".to_string(),
+                filled_quantity: dec!(0.4),
+                remaining_quantity: dec!(0.1),
+                stopped_quantity: dec!(0),
+                average_filled_price: dec!(61000),
+                order_value: Some(dec!(30500)),
+                filled_order_value: dec!(24400),
+                updated_at_ms: 1783382400500,
+                status: OrderStatus::Active,
+                error: None,
+                sequencer_tx_hash: "0xstx".to_string(),
+            })
+        );
     }
 
     #[test]

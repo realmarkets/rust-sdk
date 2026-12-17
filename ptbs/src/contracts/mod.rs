@@ -17,15 +17,20 @@ pub mod abstract_source;
 pub mod account;
 pub mod coin;
 pub mod collateral;
+#[cfg(test)]
+mod fake_node;
 pub mod faucet;
 pub mod fee;
 pub mod fixed18;
 pub mod funding;
 pub mod insurance;
+pub mod internal_source;
 pub mod iota;
 pub mod lazer_source;
+pub mod mark_source;
 pub mod market;
 pub mod mock_source;
+pub mod redstone_source;
 pub mod registry;
 pub mod soul_bound;
 
