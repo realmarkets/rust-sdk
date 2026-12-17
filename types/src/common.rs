@@ -544,6 +544,10 @@ pub enum OrderError {
     /// the trading bound is a configurable % distance from the mark price.
     /// aggressive orders are stopped before trading outside this range. a FOK
     /// killed because the band kept it from filling in full carries this too.
+    /// so does a GTC, GTT or post-only order rejected because its limit lies past
+    /// the band's far edge (a sell under its lower bound, a buy over its upper
+    /// one) when it enters the book: on submission, when its conditional fires,
+    /// or when the maker shield releases it.
     PriceBoundStopped,
 
     /// order partially or fully stopped because matching would breach the market's

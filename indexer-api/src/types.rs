@@ -952,7 +952,7 @@ pub struct Market {
     pub settlement_asset: String,
     /// Current oracle/index price
     pub price: Decimal,
-    /// Order-validation rules (precision, tick/lot sizes, trading bound, maker shield)
+    /// Order rules (precision, tick/lot sizes, trading bound, maker shield)
     pub order_rules: MarketOrderRules,
     /// Fee schedule applied to fills
     pub fees: FeeConfig,
@@ -974,8 +974,8 @@ pub struct Market {
     pub updated_at_ms: u64,
 }
 
-/// Order-validation rules applied at submission time: price/size precision,
-/// minimum order value, trading bound, and maker-shield cooldown.
+/// Order rules for a market: price/size precision, minimum order value, the
+/// trading bound applied during matching, and the maker-shield cooldown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketOrderRules {
     /// Minimum price increment
@@ -986,8 +986,14 @@ pub struct MarketOrderRules {
     pub size_decimal_places: String,
     /// Minimum notional value (in the settlement asset) for any order on this market
     pub min_order_value: Decimal,
-    /// Maximum allowed deviation from the mark price for an incoming order;
-    /// orders outside this bound are rejected.
+    /// Caps how far from the mark price an order may execute, as a fraction of
+    /// the mark: trades happen only within mark × (1 ± `trading_bound`).
+    ///
+    /// An aggressive order stops at the edge of this band instead of trading
+    /// past it. Resting orders may sit any distance away on their own side of
+    /// the book (a buy below the band, a sell above it). A GTC, GTT or post-only
+    /// limit order priced past the band's far edge (a buy over the upper bound,
+    /// a sell under the lower one) is rejected with `PriceBoundStopped`.
     pub trading_bound: Decimal,
     /// Maker shield duration in milliseconds
     pub maker_shield_ms: String,
