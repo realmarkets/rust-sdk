@@ -259,7 +259,6 @@ pub struct ListFillsFilters {
     pub filter_market_ids: Option<Vec<String>>,
     pub filter_order_id: Option<String>,
     pub filter_sequencer_tx_hash: Option<String>,
-    pub filter_tx_hash: Option<String>,
     pub filter_fill_types: Option<Vec<String>>,
     pub filter_created_at_from_ms: Option<u64>,
     pub filter_created_at_to_ms: Option<u64>,
@@ -282,13 +281,6 @@ impl ListFillsFilters {
 
     pub fn sequencer_tx_hash(mut self, v: impl Into<String>) -> Self {
         self.filter_sequencer_tx_hash = Some(v.into());
-        self
-    }
-
-    /// Deprecated alias for [`sequencer_tx_hash`](Self::sequencer_tx_hash): the same filter
-    /// under its old name, which the indexer removes in v0.35.0
-    pub fn tx_hash(mut self, v: impl Into<String>) -> Self {
-        self.filter_tx_hash = Some(v.into());
         self
     }
 
@@ -319,9 +311,6 @@ impl ToQueryString for ListFillsFilters {
         }
         if let Some(ref v) = self.filter_sequencer_tx_hash {
             params.push(format!("f[sequencer_tx_hash]={}", urlencoding::encode(v)));
-        }
-        if let Some(ref v) = self.filter_tx_hash {
-            params.push(format!("f[tx_hash]={}", urlencoding::encode(v)));
         }
         if let Some(ref v) = self.filter_fill_types {
             params.push(format!("f[fill_types]={}", v.join(",")));
@@ -367,6 +356,8 @@ impl ListLiquidationsFilters {
         self
     }
 
+    /// `Takeover` also matches an `OnBook` liquidation whose `outcome_detail.takeover` is set: the
+    /// designated liquidator took over what the book left of an isolated position
     pub fn outcomes(mut self, v: impl IntoIterator<Item = crate::LiquidationOutcome>) -> Self {
         self.filter_outcomes = Some(v.into_iter().map(|s| s.to_string()).collect());
         self

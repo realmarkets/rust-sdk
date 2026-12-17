@@ -59,42 +59,12 @@ impl InternalSource {
 
 #[cfg(test)]
 mod tests {
-    use std::{str::FromStr, time::Duration};
+    use std::str::FromStr;
 
-    use futures_util::future::BoxFuture;
-    use iota_sdk_types::{Argument, SharedObjectReference};
+    use iota_sdk_types::Argument;
 
     use super::*;
-    use crate::{ObjectArgCache, ObjectArgSource, TransientCache, utils::RetryHook};
-
-    // what the node answers for any object: shared since version 7, read-only
-    // until a call takes it mutably
-    struct SharedSince7;
-
-    impl ObjectArgSource for SharedSince7 {
-        fn object_arg_within<'a>(
-            &'a self,
-            object_id: ObjectId,
-            _: Duration,
-            _: Option<&'a RetryHook>,
-        ) -> BoxFuture<'a, anyhow::Result<Input>> {
-            return Box::pin(async move {
-                return Ok(Input::Shared(SharedObjectReference {
-                    object_id,
-                    initial_shared_version: 7.into(),
-                    mutable: false,
-                }));
-            });
-        }
-    }
-
-    fn shared(id: &str, initial_shared_version: u64, mutable: bool) -> Input {
-        return Input::Shared(SharedObjectReference {
-            object_id: ObjectId::from_str(id).unwrap(),
-            initial_shared_version: initial_shared_version.into(),
-            mutable,
-        });
-    }
+    use crate::contracts::fake_node::{builder, shared};
 
     fn u256(value: u64) -> Vec<u8> {
         let mut bytes = vec![1u8]; // Some
@@ -114,8 +84,7 @@ mod tests {
             package_address: ObjectId::from_str("0xa8").unwrap(),
             clock_object_arg: shared("0x6", 1, false),
         };
-        let cache = ObjectArgCache::new(SharedSince7);
-        let mut builder = TransactionBuilder::new(TransientCache::with_cache(cache));
+        let mut builder = builder();
         let market_id = Address::from_str("0x42").unwrap();
         let prices = [
             Some(U256::from(1u64)),

@@ -751,8 +751,9 @@ pub enum MarginParameterError {
     /// unrealised pnl — is negative. it cannot be moved into the cross group or
     /// re-priced; it exits through liquidation.
     IsolatedPositionBankrupt,
-    /// applying the switch would put the cross-margin group below maintenance
-    /// margin requirement (post-switch equity < maintenance).
+    /// the change would leave a group below its maintenance margin: the
+    /// cross-margin group a switch leaves, the isolated group a switch to
+    /// isolated opens, or the isolated position a lowered IMR leaves.
     WouldBreachMaintenanceMargin,
     /// raising the IMR would require more margin than the account's free margin
     /// can cover (free margin < the increase in the position's margin).
@@ -773,6 +774,9 @@ pub enum MarginParameterError {
     /// partial rounds: its margin parameters stay as they are until the
     /// liquidation releases it.
     AccountInLiquidation,
+    /// the market's mark price is stale: the change would be priced against a
+    /// price the market may have left, so it is refused until the mark updates.
+    MarkPriceStale,
 }
 
 /// Outcome of applying a v2 multisig envelope. Carries either the accepted

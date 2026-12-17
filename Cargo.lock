@@ -893,6 +893,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bnum"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "119771309b95163ec7aaf79810da82f7cd0599c19722d48b9c03894dca833966"
+
+[[package]]
 name = "borsh"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1767,9 +1773,9 @@ dependencies = [
 
 [[package]]
 name = "fastcrypto"
-version = "0.1.11"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7ba8f556d75586dd5d9148df99ca02d8afbab9ba230a4f028de54eb0d3bfced"
+checksum = "871c3ba6a13af4bbf1175d3e28ccdf7f1f8a040b8aceb2a9abe0a46791f98611"
 dependencies = [
  "ark-ec",
  "ark-ff 0.4.2",
@@ -1821,7 +1827,6 @@ dependencies = [
  "static_assertions",
  "thiserror 1.0.69",
  "tokio",
- "tracing",
  "typenum",
  "x509-parser",
  "zeroize",
@@ -1829,12 +1834,12 @@ dependencies = [
 
 [[package]]
 name = "fastcrypto-derive"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea839b19e2241156eb78b1c33066df25266e893ba85a6b283ceb3bd8a1a6d21b"
+checksum = "76da189a5c2fc9493b2ea47acc68df2c47f732aa1953d8c94c3e1ac65381cb6c"
 dependencies = [
  "quote",
- "syn 1.0.109",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1892,16 +1897,6 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
-
-[[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
-]
 
 [[package]]
 name = "find-msvc-tools"
@@ -2557,24 +2552,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "impl-codec"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d40b9d5e17727407e55028eafc22b2dc68781786e6d7eb8a21103f5058e3a14"
-dependencies = [
- "parity-scale-codec",
-]
-
-[[package]]
-name = "impl-serde"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a143eada6a1ec4aefa5049037a26a6d597bfd64f8c026d07b77133e02b7dd0b"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "impl-trait-for-tuples"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2643,9 +2620,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-crypto"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e02fcb53ed08067dd56c5111240aa708093f0effa46a991968d270b5c7b86cbd"
+checksum = "c6838d80d7fefbf4453468fcc126071570af4cd787fd3fb5f0a52c43e7e0458d"
 dependencies = [
  "base64ct",
  "bech32 0.12.0",
@@ -2662,9 +2639,9 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-grpc-client"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcb52f22c843dce05eeb36a4c5db055df39fa824d1871c38d3909e3e45c5cd3a"
+checksum = "f970900db88189090cd172aa1aa2d533588142bc6eae23acc4debbc8768afa5b"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -2674,18 +2651,20 @@ dependencies = [
  "iota-sdk-transaction-builder",
  "iota-sdk-types",
  "prost",
+ "semver 1.0.28",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tower-service",
 ]
 
 [[package]]
 name = "iota-sdk-grpc-types"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1038f684323581d52cd210d743f98ef2dbb0ca853fb08618ac9bd8afffe445e9"
+checksum = "6b89f478162be158e44624e3d1ddd9a361cfc8f063b3baa6e05f7ee303441c79"
 dependencies = [
  "bcs 0.2.1",
  "iota-sdk-types",
@@ -2700,29 +2679,26 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-move-types"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b019226e53c4386cf31ff9d6afde8e46c066959700705f5600789013bb16ac6"
+checksum = "304aa3c8b689609243296b45e3b4cfacdd551b0c8cd51ba623842c621e346de9"
 dependencies = [
- "filetime",
  "iota-sdk-types",
  "paste",
- "primitive-types 0.14.0",
  "variadics_please",
 ]
 
 [[package]]
 name = "iota-sdk-transaction-builder"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6553cacc92a39c22bb9f7d95bce24a265fadeb34f82c2141970738c275de29ce"
+checksum = "787643076ac2ea32537d5f8bffcb7504a8a82464d37d93495ab469d58d9750aa"
 dependencies = [
  "bcs 0.2.1",
  "derive_more 2.1.1",
  "iota-sdk-crypto",
  "iota-sdk-move-types",
  "iota-sdk-types",
- "primitive-types 0.14.0",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -2732,17 +2708,17 @@ dependencies = [
 
 [[package]]
 name = "iota-sdk-types"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7be7c68f7361494137105993c41b732f17760707699dd31ef2cac3528d2d719"
+checksum = "0861826266781b920ed9dfa427a4f8f5b4e1abbc8470ce41e1d653e8e52114df"
 dependencies = [
  "base64ct",
  "bcs 0.2.1",
  "blake2 0.11.0",
+ "bnum",
  "bs58 0.5.1",
  "bytestring",
  "derive_more 2.1.1",
- "filetime",
  "getrandom 0.2.17",
  "hex",
  "paste",
@@ -3678,20 +3654,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b34d9fd68ae0b74a41b21c03c2f62847aa0ffea044eee893b4c140b37e244e2"
 dependencies = [
  "fixed-hash",
- "impl-codec 0.6.0",
- "uint 0.9.5",
-]
-
-[[package]]
-name = "primitive-types"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "721a1da530b5a2633218dc9f75713394c983c352be88d2d7c9ee85e2c4c21794"
-dependencies = [
- "fixed-hash",
- "impl-codec 0.7.1",
- "impl-serde",
- "uint 0.10.1",
+ "impl-codec",
+ "uint",
 ]
 
 [[package]]
@@ -4349,7 +4313,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "parity-scale-codec",
- "primitive-types 0.12.2",
+ "primitive-types",
  "proptest",
  "rand 0.8.7",
  "rand 0.9.5",
@@ -5682,18 +5646,6 @@ name = "uint"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76f64bba2c53b04fcab63c01a7d7427eadc821e3bc48c34dc9ba29c501164b52"
-dependencies = [
- "byteorder",
- "crunchy",
- "hex",
- "static_assertions",
-]
-
-[[package]]
-name = "uint"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f9227a75a5a540a464c832ad4a4195dbdbecd8787610a56262721fde6f04f90"
 dependencies = [
  "byteorder",
  "crunchy",

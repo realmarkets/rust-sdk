@@ -232,6 +232,9 @@ pub enum ErrorString {
     /// A client order id was longer than `MAX_CLIENT_ID_BYTES`
     #[serde(rename = "client order id too long")]
     ClientOrderIdTooLong,
+    /// A client order id carried a character `is_client_id_char` refuses
+    #[serde(rename = "client order id has an invalid character")]
+    ClientOrderIdInvalidCharacter,
     /// New block command is restricted and cannot be executed
     #[serde(rename = "new block command is restricted")]
     NewBlockCommandIsRestricted,
@@ -330,6 +333,10 @@ pub enum ErrorString {
     /// `MAX_CLIENT_ID_BYTES`
     #[serde(rename = "order link parent client order id too long")]
     OrderLinkClientOrderIdTooLong,
+    /// A linked conditional named its parent by a client order id carrying a
+    /// character `is_client_id_char` refuses
+    #[serde(rename = "order link parent client order id has an invalid character")]
+    OrderLinkClientOrderIdInvalidCharacter,
     /// A linked conditional did not specify a fill quantity threshold
     #[serde(rename = "order link requires a fill quantity threshold")]
     OrderLinkMissingFillQuantity,
@@ -349,6 +356,10 @@ pub enum ErrorString {
     /// `MAX_CLIENT_ID_BYTES`
     #[serde(rename = "oco link client order id too long")]
     OcoClientOrderIdTooLong,
+    /// An OCO link named its partner by a client order id carrying a character
+    /// `is_client_id_char` refuses
+    #[serde(rename = "oco link client order id has an invalid character")]
+    OcoClientOrderIdInvalidCharacter,
     /// An OCO link named the order's own client order id
     #[serde(rename = "oco link cannot reference the order itself")]
     OcoSelfReference,
@@ -424,6 +435,9 @@ pub enum ErrorString {
     /// A numeric trailing distance is not a multiple of the market's tick size
     #[serde(rename = "trailing distance is not a multiple of tick size")]
     TrailingDistanceNotMultipleOfTickSize,
+    /// A falls-below numeric trailing distance is at or over the market's mark
+    #[serde(rename = "trailing distance must be under the mark")]
+    TrailingDistanceNotUnderMark,
     /// A trailing percentage is not a valid decimal
     #[serde(rename = "invalid trailing percentage")]
     InvalidTrailingPercentage,
@@ -451,9 +465,16 @@ pub enum ErrorString {
     /// The transaction's client request id was longer than `MAX_CLIENT_ID_BYTES`
     #[serde(rename = "client request id too long")]
     ClientRequestIdTooLong,
+    /// The transaction's client request id carried a character
+    /// `is_client_id_char` refuses
+    #[serde(rename = "client request id has an invalid character")]
+    ClientRequestIdInvalidCharacter,
     /// The transaction carries no commands
     #[serde(rename = "transaction carries no commands")]
     NoCommands,
+    /// The transaction is larger than the byte budget of the commands it carries
+    #[serde(rename = "transaction too large for its commands")]
+    TransactionTooLarge,
     /// IMR value is below the market's minimum IMR
     #[serde(rename = "imr below market minimum")]
     ImrBelowMarketMinimum,
@@ -1069,6 +1090,38 @@ pub const ERROR_CONDITIONAL_TRAILING_PERCENTAGE_TOO_MANY_DECIMAL_PLACES: Error =
     details: None,
 };
 
+/// Error 177: the order's client order id carries a character
+/// `is_client_id_char` refuses
+pub const ERROR_SUBMIT_ORDER_CLIENT_ORDER_ID_INVALID_CHARACTER: Error = Error {
+    error_code: 177,
+    error_string: ErrorString::ClientOrderIdInvalidCharacter,
+    details: None,
+};
+
+/// Error 178: a linked conditional names its parent by a client order id
+/// carrying a character `is_client_id_char` refuses
+pub const ERROR_CONDITIONAL_ORDER_LINK_CLIENT_ORDER_ID_INVALID_CHARACTER: Error = Error {
+    error_code: 178,
+    error_string: ErrorString::OrderLinkClientOrderIdInvalidCharacter,
+    details: None,
+};
+
+/// Error 179: an OCO link names its partner by a client order id carrying a
+/// character `is_client_id_char` refuses
+pub const ERROR_CONDITIONAL_OCO_CLIENT_ORDER_ID_INVALID_CHARACTER: Error = Error {
+    error_code: 179,
+    error_string: ErrorString::OcoClientOrderIdInvalidCharacter,
+    details: None,
+};
+
+/// Error 180: a falls-below numeric trailing distance is at or over the market's
+/// mark, so the order could only fire after the price first rose past it
+pub const ERROR_CONDITIONAL_TRAILING_DISTANCE_NOT_UNDER_MARK: Error = Error {
+    error_code: 180,
+    error_string: ErrorString::TrailingDistanceNotUnderMark,
+    details: None,
+};
+
 // Order Cancellation Errors (200-299)
 
 /// Error 201: Order cancellation submitted without specifying a market identifier
@@ -1111,6 +1164,14 @@ pub const ERROR_CANCEL_ORDER_EMPTY_CLIENT_ORDER_ID: Error = Error {
 pub const ERROR_CANCEL_ORDER_CLIENT_ORDER_ID_TOO_LONG: Error = Error {
     error_code: 206,
     error_string: ErrorString::ClientOrderIdTooLong,
+    details: None,
+};
+
+/// Error 207: order cancellation names the order by a client order id carrying
+/// a character `is_client_id_char` refuses
+pub const ERROR_CANCEL_ORDER_CLIENT_ORDER_ID_INVALID_CHARACTER: Error = Error {
+    error_code: 207,
+    error_string: ErrorString::ClientOrderIdInvalidCharacter,
     details: None,
 };
 
@@ -1245,6 +1306,24 @@ pub const ERROR_CLIENT_REQUEST_ID_TOO_LONG: Error = Error {
 pub const ERROR_NO_COMMANDS: Error = Error {
     error_code: 433,
     error_string: ErrorString::NoCommands,
+    details: None,
+};
+
+/// Error 434: the transaction's client request id carries a character
+/// `is_client_id_char` refuses
+pub const ERROR_CLIENT_REQUEST_ID_INVALID_CHARACTER: Error = Error {
+    error_code: 434,
+    error_string: ErrorString::ClientRequestIdInvalidCharacter,
+    details: None,
+};
+
+/// Error 435: the transaction is larger than its commands account for. Either
+/// the envelope outside its payload string, or the decoded payload, exceeds the
+/// bytes its largest valid form takes pretty-printed with 2-space indentation.
+/// `details` names the part, its size and its limit.
+pub const ERROR_TRANSACTION_TOO_LARGE: Error = Error {
+    error_code: 435,
+    error_string: ErrorString::TransactionTooLarge,
     details: None,
 };
 

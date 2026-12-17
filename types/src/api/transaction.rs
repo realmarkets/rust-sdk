@@ -275,8 +275,66 @@ pub const MAX_TRANSACTION_COMMANDS: usize = 1_000;
 /// `client_order_id`, the client order ids a conditional's links name, a
 /// cancellation's `client_order_id`, and the envelope's `client_request_id`.
 /// Each is kept with the order or the transaction, so the sequencer refuses a
-/// longer one rather than store it.
+/// longer one rather than store it. [`is_client_id_char`] bounds what it may
+/// contain.
 pub const MAX_CLIENT_ID_BYTES: usize = 128;
+
+/// Whether `c` may appear in a client-chosen id (the ids [`MAX_CLIENT_ID_BYTES`]
+/// bounds): an ASCII letter or digit, `.`, `_`, `:` or `-`. The sequencer
+/// refuses an id carrying anything else.
+///
+/// Every consumer of the event stream stores and shows these ids — a database
+/// column, a log line, a web page, a URL — and none of these characters means
+/// anything to any of them: no control character, no markup, no lookalike or
+/// direction-changing code point.
+///
+/// ```rust
+/// use types::api::is_client_id_char;
+///
+/// assert!("9b2f-4c1e:retry_2.tp".chars().all(is_client_id_char));
+/// assert!(!"a\0b".chars().all(is_client_id_char));
+/// ```
+pub fn is_client_id_char(c: char) -> bool {
+    return c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-');
+}
+
+/// A rule a client-chosen id breaks. The builders refuse an id that breaks one,
+/// and the sequencer refuses it under the field's own code with this error's
+/// display as the `details`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientIdError {
+    /// Longer than [`MAX_CLIENT_ID_BYTES`].
+    #[error("{len} bytes, at most {MAX_CLIENT_ID_BYTES}")]
+    TooLong { len: usize },
+    /// Carries a character [`is_client_id_char`] refuses: the first one, at byte
+    /// offset `at`. The display escapes it, so a control or direction-changing
+    /// character is never printed raw.
+    #[error("{character:?} at byte {at}, allowed A-Z a-z 0-9 . _ : -")]
+    InvalidCharacter { character: char, at: usize },
+}
+
+impl ClientIdError {
+    /// Every rule `id` breaks, the length first: none, one or both.
+    ///
+    /// ```rust
+    /// use types::api::ClientIdError;
+    ///
+    /// assert_eq!(ClientIdError::all("tp-1").next(), None);
+    /// assert_eq!(
+    ///     ClientIdError::all("tp 1").collect::<Vec<_>>(),
+    ///     vec![ClientIdError::InvalidCharacter { character: ' ', at: 2 }]
+    /// );
+    /// ```
+    pub fn all(id: &str) -> impl Iterator<Item = ClientIdError> {
+        let too_long =
+            (id.len() > MAX_CLIENT_ID_BYTES).then_some(ClientIdError::TooLong { len: id.len() });
+        let invalid_character = id
+            .char_indices()
+            .find(|&(_, c)| !is_client_id_char(c))
+            .map(|(at, character)| ClientIdError::InvalidCharacter { character, at });
+        return too_long.into_iter().chain(invalid_character);
+    }
+}
 
 /// Builder for constructing `TransactionPayload` instances.
 ///
@@ -677,6 +735,8 @@ impl TransactionPayload {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Transaction {
+    /// At most [`MAX_CLIENT_ID_BYTES`] bytes (432), each a character
+    /// [`is_client_id_char`] takes (434).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<Arc<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -700,6 +760,19 @@ pub enum TransactionBuilderError {
     /// - `signature` - The cryptographic signature (when using `build()`)
     #[error("Missing required field: {field}")]
     MissingField { field: &'static str },
+
+    /// The `client_request_id` breaks a rule the sequencer would refuse it under,
+    /// `ClientRequestIdTooLong` (432) or `ClientRequestIdInvalidCharacter` (434).
+    #[error("Invalid client request id: {0}")]
+    InvalidClientRequestId(ClientIdError),
+}
+
+// an empty client request id is accepted: the sequencer takes it as given
+fn validate_client_request_id(id: Option<&str>) -> Result<(), TransactionBuilderError> {
+    return match id.into_iter().flat_map(ClientIdError::all).next() {
+        Some(broken) => Err(TransactionBuilderError::InvalidClientRequestId(broken)),
+        None => Ok(()),
+    };
 }
 
 /// Builder for constructing `Transaction` instances.
@@ -884,7 +957,8 @@ impl TransactionBuilder {
     /// # Returns
     ///
     /// * `Ok(Transaction)` - Successfully signed and built transaction
-    /// * `Err(TransactionBuilderError)` - Missing payload
+    /// * `Err(TransactionBuilderError)` - Missing payload, or a `client_request_id`
+    ///   breaking a [`ClientIdError`] rule
     ///
     /// # Behavior
     ///
@@ -918,6 +992,7 @@ impl TransactionBuilder {
         let mut payload = self
             .payload_to_sign
             .ok_or(TransactionBuilderError::MissingField { field: "payload" })?;
+        validate_client_request_id(self.client_request_id.as_deref())?;
 
         let signer = signer.into();
 
@@ -962,6 +1037,9 @@ impl TransactionBuilder {
     /// - `payload` (base64 string) has not been set
     /// - `signature` (base64 string) has not been set
     ///
+    /// Returns `TransactionBuilderError::InvalidClientRequestId` if the
+    /// `client_request_id` breaks a [`ClientIdError`] rule.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -982,6 +1060,7 @@ impl TransactionBuilder {
         let signature = self
             .signature
             .ok_or(TransactionBuilderError::MissingField { field: "signature" })?;
+        validate_client_request_id(self.client_request_id.as_deref())?;
 
         Ok(Transaction {
             client_request_id: self.client_request_id,
@@ -1073,9 +1152,110 @@ mod tests {
     use base64_simd::STANDARD as BASE64;
 
     use crate::api::{
-        CancelOrderRequest, Command, MAX_TRANSACTION_COMMANDS, TransactionPayload,
-        TransactionPayloadBuilderError, errors::ErrorString,
+        CancelOrderRequest, ClientIdError, Command, MAX_CLIENT_ID_BYTES, MAX_TRANSACTION_COMMANDS,
+        Transaction, TransactionBuilderError, TransactionPayload, TransactionPayloadBuilderError,
+        errors::ErrorString, is_client_id_char,
     };
+
+    #[test]
+    fn a_client_id_takes_exactly_the_ascii_letters_digits_and_four_marks() {
+        let allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-";
+        assert_eq!(allowed.len(), 66);
+
+        for c in (0..=127u8).map(char::from) {
+            assert_eq!(is_client_id_char(c), allowed.contains(c), "{c:?}");
+        }
+    }
+
+    // past ascii: a c1 control, a lookalike letter, and the invisible and
+    // direction-changing code points that make two ids read alike
+    #[test]
+    fn a_client_id_takes_nothing_past_ascii() {
+        for c in [
+            '\u{80}', 'é', '\u{200b}', '\u{202e}', '\u{2066}', '\u{feff}',
+        ] {
+            assert!(!is_client_id_char(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_id_breaking_both_rules_reports_both_the_length_first() {
+        assert_eq!(ClientIdError::all("").next(), None);
+        assert_eq!(
+            ClientIdError::all(&"a".repeat(MAX_CLIENT_ID_BYTES)).next(),
+            None
+        );
+
+        let both = format!("{}\0", "a".repeat(MAX_CLIENT_ID_BYTES));
+        assert_eq!(
+            ClientIdError::all(&both).collect::<Vec<_>>(),
+            vec![
+                ClientIdError::TooLong { len: 129 },
+                ClientIdError::InvalidCharacter {
+                    character: '\0',
+                    at: 128
+                },
+            ]
+        );
+    }
+
+    fn envelope_with_request_id(id: &str) -> Result<Transaction, TransactionBuilderError> {
+        return Transaction::builder()
+            .client_request_id(id)
+            .payload_base64("eyJzZW5kZXIi")
+            .signature_base64("0x00")
+            .build();
+    }
+
+    // the sequencer takes an empty client request id, so the builder does too
+    #[test]
+    fn the_envelope_builder_takes_a_client_request_id_the_sequencer_takes() {
+        for id in ["", "393e6d50-7cf7-4069-a758-0e837e7178bc"] {
+            assert!(envelope_with_request_id(id).is_ok(), "{id:?}");
+        }
+        assert!(envelope_with_request_id(&"r".repeat(MAX_CLIENT_ID_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn the_envelope_builder_refuses_a_client_request_id_the_sequencer_refuses() {
+        let error = envelope_with_request_id("req\nid").unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                TransactionBuilderError::InvalidClientRequestId(ClientIdError::InvalidCharacter {
+                    character: '\n',
+                    at: 3
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Invalid client request id: '\\n' at byte 3, allowed A-Z a-z 0-9 . _ : -"
+        );
+    }
+
+    #[cfg(feature = "crypto_support")]
+    #[test]
+    fn signing_refuses_a_client_request_id_the_sequencer_refuses() {
+        let result = Transaction::builder()
+            .client_request_id("r".repeat(MAX_CLIENT_ID_BYTES + 1))
+            .payload(payload_of(cancels(1)).unwrap())
+            .sign_and_build(
+                "iotaprivkey1qrsd2u9ztqr6z2y78sp2ch8kcyak9cx3ezphkpp4acqaqruajxr6qye2645",
+            );
+
+        assert!(
+            matches!(
+                result,
+                Err(TransactionBuilderError::InvalidClientRequestId(
+                    ClientIdError::TooLong { len: 129 }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
 
     // an unknown field nested past the limit: sonic would skip it by recursing
     // once per level and overflow the stack, so it is refused before parsing;

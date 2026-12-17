@@ -77,7 +77,10 @@ use serde::{
     de::{self, Visitor},
 };
 
-use crate::core::{AccountId, MarketId};
+use crate::{
+    api::ClientIdError,
+    core::{AccountId, MarketId},
+};
 
 /// Request to cancel an existing order in the matching engine.
 ///
@@ -154,7 +157,9 @@ use crate::core::{AccountId, MarketId};
 /// - A request naming an order names its market too (201)
 /// - The account field is not empty (203)
 /// - `order_id` and `client_order_id` are not both set (204)
-/// - `client_order_id`, when set, is not empty (205)
+/// - `client_order_id`, when set, is not empty (205), at most
+///   [`MAX_CLIENT_ID_BYTES`](crate::api::MAX_CLIENT_ID_BYTES) bytes (206), and only of
+///   characters [`is_client_id_char`](crate::api::is_client_id_char) takes (207)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CancelOrderRequest {
     /// The market identifier where the order should be canceled.
@@ -653,8 +658,9 @@ impl CancelOrderRequestBuilder {
     ///
     /// Returns `CancelOrderRequestBuilderError::MissingField` if the `account` has not
     /// been set, or neither a `market` nor `all_markets`;
-    /// `CancelOrderRequestBuilderError::InvalidFieldValue` if either id does not parse
-    /// or the client order id is the empty string; and
+    /// `CancelOrderRequestBuilderError::InvalidFieldValue` if either id does not parse,
+    /// or the client order id is the empty string or breaks a [`ClientIdError`] rule,
+    /// which is then its `value`; and
     /// `CancelOrderRequestBuilderError::ConflictingFields` if `all_markets` is set
     /// beside a `market`, an `order_id` or a `client_order_id`.
     ///
@@ -691,13 +697,7 @@ impl CancelOrderRequestBuilder {
             }
         })?;
 
-        // the sequencer refuses an empty client order id (error 205)
-        if self.client_order_id.as_deref() == Some("") {
-            return Err(CancelOrderRequestBuilderError::InvalidFieldValue {
-                field: "client_order_id",
-                value: String::new(),
-            });
-        }
+        validate_client_order_id(self.client_order_id.as_deref())?;
 
         return Ok(CancelOrderRequest {
             market_id,
@@ -748,6 +748,25 @@ impl CancelOrderRequestBuilder {
     }
 }
 
+// the sequencer's client order id rules (errors 205, 206 and 207): an empty id is
+// reported as itself, a broken rule as what broke
+fn validate_client_order_id(id: Option<&str>) -> Result<(), CancelOrderRequestBuilderError> {
+    let Some(id) = id else {
+        return Ok(());
+    };
+    let value = if id.is_empty() {
+        String::new()
+    } else if let Some(broken) = ClientIdError::all(id).next() {
+        broken.to_string()
+    } else {
+        return Ok(());
+    };
+    return Err(CancelOrderRequestBuilderError::InvalidFieldValue {
+        field: "client_order_id",
+        value,
+    });
+}
+
 impl CancelOrderRequest {
     /// Creates a new builder for constructing a `CancelOrderRequest`.
     ///
@@ -778,6 +797,48 @@ impl CancelOrderRequest {
 #[cfg(test)]
 mod tests {
     use super::{CancelOrderRequest, CancelOrderRequestBuilderError};
+    use crate::api::MAX_CLIENT_ID_BYTES;
+
+    fn refused_value(client_order_id: &str) -> String {
+        let result = CancelOrderRequest::builder()
+            .market("0x123")
+            .account("0x123")
+            .client_order_id(client_order_id)
+            .build();
+        return match result {
+            Err(CancelOrderRequestBuilderError::InvalidFieldValue {
+                field: "client_order_id",
+                value,
+            }) => value,
+            other => panic!("expected the client order id refused, got {other:?}"),
+        };
+    }
+
+    #[test]
+    fn the_builder_takes_the_longest_client_order_id_of_allowed_characters() {
+        let result = CancelOrderRequest::builder()
+            .market("0x123")
+            .account("0x123")
+            .client_order_id(format!(
+                "AZaz09._:-{}",
+                "a".repeat(MAX_CLIENT_ID_BYTES - 10)
+            ))
+            .build();
+
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn the_builder_refuses_a_client_order_id_the_sequencer_refuses() {
+        assert_eq!(
+            refused_value(&"a".repeat(MAX_CLIENT_ID_BYTES + 1)),
+            "129 bytes, at most 128"
+        );
+        assert_eq!(
+            refused_value("a\u{1b}[0m"),
+            "'\\u{1b}' at byte 1, allowed A-Z a-z 0-9 . _ : -"
+        );
+    }
 
     #[test]
     fn the_builder_refuses_an_empty_client_order_id() {

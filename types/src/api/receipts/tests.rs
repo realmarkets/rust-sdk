@@ -313,6 +313,14 @@ fn liquidation_variant_names_are_frozen() {
         json::from_str::<MarginParameterError>(r#""AccountInLiquidation""#).unwrap(),
         MarginParameterError::AccountInLiquidation
     );
+    assert_eq!(
+        json::to_string(&MarginParameterError::MarkPriceStale).unwrap(),
+        r#""MarkPriceStale""#
+    );
+    assert_eq!(
+        json::from_str::<MarginParameterError>(r#""MarkPriceStale""#).unwrap(),
+        MarginParameterError::MarkPriceStale
+    );
 }
 
 // the cancel of a closed position's conditionals travels by name, as every other

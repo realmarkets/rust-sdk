@@ -989,11 +989,13 @@ mod tests {
         types::{
             AccountEvent, AccountEventType, AccountFeeRate, AccountFees, Code, Direction,
             LiquidatedPosition, Liquidation, LiquidationAdlClose, LiquidationAdlFill,
-            LiquidationInsuranceClose, LiquidationMarginGroup, LiquidationOnBookClose,
-            LiquidationOutcome, LiquidationOutcomeDetail, LiquidationTakeoverClose,
-            LiquidationTakeoverReason, LiquidationTrigger, ListAccountEventsResponse,
-            ListAccountsResponse, ListLiquidationsResponse, ListMarketsResponse, MarketTradingMode,
-            PartialLiquidationCompleted, WithdrawalRejected, WithdrawalStatus,
+            LiquidationDebtCover, LiquidationInsuranceClose, LiquidationMarginGroup,
+            LiquidationOnBookClose, LiquidationOutcome, LiquidationOutcomeDetail,
+            LiquidationTakeoverClose, LiquidationTakeoverReason, LiquidationTrigger, LiquidityStep,
+            ListAccountEventsResponse, ListAccountsResponse, ListLiquidationsResponse,
+            ListMarketsResponse, MarketTradingMode, MarketTradingSession, MarketTradingSessionRule,
+            MarketTradingSessionSettings, OrderLiquidationCompleted, PartialLiquidationCompleted,
+            PositionAutoDeleveraged, WithdrawalRejected, WithdrawalStatus,
         },
     };
 
@@ -1185,18 +1187,38 @@ mod tests {
         assert!(account.fees.is_empty());
         assert_eq!(account.available_balance_for_trading, None);
         assert_eq!(account.available_balance_for_withdrawals, None);
+        assert_eq!(account.equity_cross, None);
+        assert_eq!(account.maintenance_margin, None);
     }
 
+    // a cross group with no positive equity has no maintenance margin usage
     #[test]
-    fn an_account_decodes_its_fees_and_both_available_balances() {
-        let body = br#"{"data":[{"node_state_version":"21793","id":"0xacc","account_object_id":"0xobj","created_at_ms":1792003084156,"registered_at_ms":1792003084156,"updated_at_ms":1792003735927,"address":"0xowner","account_index":"3","asset_id":"0x2::usdc::USDC","unrealised_pnl":"0","realised_pnl":"0","equity":"100","margin_allocated_cross_contracts":null,"margin_allocated_isolated_contracts":null,"margin_allocated_orders":null,"available_balance":"90","available_balance_for_trading":"90","available_balance_for_withdrawals":"75","settled_balances":[],"can_deposit":true,"can_withdraw":true,"can_trade":true,"is_rate_limit_exempt":false,"is_deposit_limit_exempt":false,"is_withdrawal_safeguard_exempt":false,"order_indexing_suspended":false,"cooldown_withdrawal_count":0,"cooldown_withdrawal_total":"0","account_withdrawal_count_delay_active":false,"account_cumulative_withdrawal_delay_active":false,"values_refreshed_at_ms":1792003735927,"maker_fee_tier":3,"taker_fee_tier":3,"discount_tier":1,"fees":[{"fee_config_id":"0xfee","maker":{"tier":3,"rate":"-0.0001","discount":"1"},"taker":{"tier":3,"rate":"0.00036","discount":"0.9"}}]}],"pagination":{"next_cursor":null}}"#;
+    fn an_account_decodes_its_margin_totals() {
+        let body = br#"{"data":[{"node_state_version":"21793","id":"0xacc","account_object_id":"0xobj","created_at_ms":1792003084156,"registered_at_ms":1792003084156,"updated_at_ms":1792003735927,"address":"0xowner","account_index":"3","asset_id":"0x2::usdc::USDC","unrealised_pnl":"-30","realised_pnl":"0","equity":"100","equity_cross":"-5","equity_isolated":"105","position_mark_notional":"3000","position_mark_notional_cross":"2000","position_mark_notional_isolated":"1000","maintenance_margin":"20","maintenance_margin_usage":null,"margin_allocated_cross_contracts":"40","margin_allocated_isolated_contracts":"100","margin_allocated_orders":"0","available_balance_for_trading":"0","available_balance_for_withdrawals":"0","settled_balances":[],"can_deposit":true,"can_withdraw":true,"can_trade":true,"is_rate_limit_exempt":false,"is_deposit_limit_exempt":false,"is_withdrawal_safeguard_exempt":false,"order_indexing_suspended":false,"cooldown_withdrawal_count":0,"cooldown_withdrawal_total":"0","account_withdrawal_count_delay_active":false,"account_cumulative_withdrawal_delay_active":false,"values_refreshed_at_ms":1792003735927,"fees":[]}],"pagination":{"next_cursor":null}}"#;
 
         let resp: ListAccountsResponse = parse_api_response(StatusCode::OK, body).unwrap();
 
         let [account] = resp.data.as_slice() else {
             panic!("expected one account, got {}", resp.data.len());
         };
-        assert_eq!(account.available_balance, Some(dec!(90)));
+        assert_eq!(account.equity_cross, Some(dec!(-5)));
+        assert_eq!(account.equity_isolated, Some(dec!(105)));
+        assert_eq!(account.position_mark_notional, Some(dec!(3000)));
+        assert_eq!(account.position_mark_notional_cross, Some(dec!(2000)));
+        assert_eq!(account.position_mark_notional_isolated, Some(dec!(1000)));
+        assert_eq!(account.maintenance_margin, Some(dec!(20)));
+        assert_eq!(account.maintenance_margin_usage, None);
+    }
+
+    #[test]
+    fn an_account_decodes_its_fees_and_both_available_balances() {
+        let body = br#"{"data":[{"node_state_version":"21793","id":"0xacc","account_object_id":"0xobj","created_at_ms":1792003084156,"registered_at_ms":1792003084156,"updated_at_ms":1792003735927,"address":"0xowner","account_index":"3","asset_id":"0x2::usdc::USDC","unrealised_pnl":"0","realised_pnl":"0","equity":"100","margin_allocated_cross_contracts":null,"margin_allocated_isolated_contracts":null,"margin_allocated_orders":null,"available_balance_for_trading":"90","available_balance_for_withdrawals":"75","settled_balances":[],"can_deposit":true,"can_withdraw":true,"can_trade":true,"is_rate_limit_exempt":false,"is_deposit_limit_exempt":false,"is_withdrawal_safeguard_exempt":false,"order_indexing_suspended":false,"cooldown_withdrawal_count":0,"cooldown_withdrawal_total":"0","account_withdrawal_count_delay_active":false,"account_cumulative_withdrawal_delay_active":false,"values_refreshed_at_ms":1792003735927,"fees":[{"fee_config_id":"0xfee","maker":{"tier":3,"rate":"-0.0001","discount":"1"},"taker":{"tier":3,"rate":"0.00036","discount":"0.9"}}]}],"pagination":{"next_cursor":null}}"#;
+
+        let resp: ListAccountsResponse = parse_api_response(StatusCode::OK, body).unwrap();
+
+        let [account] = resp.data.as_slice() else {
+            panic!("expected one account, got {}", resp.data.len());
+        };
         assert_eq!(account.available_balance_for_trading, Some(dec!(90)));
         assert_eq!(account.available_balance_for_withdrawals, Some(dec!(75)));
         assert_eq!(
@@ -1221,7 +1243,7 @@ mod tests {
     // every field it could not know is null
     #[test]
     fn a_liquidation_page_decodes_a_current_round_and_an_old_one() {
-        let body = br#"{"data":[{"liquidation_id":7,"market_id":"0xbtc","account_id":"0xacc","margin_group":"Cross","trigger":"OwnOrder","requested_by":null,"mark_price":"61250.5","cancelled_order_ids":["834604701"],"cancelled_conditional_ids":[],"position_before":{"direction":"Long","size":"0.5","revision":41},"position_after":{"direction":"Long","size":"0.1","revision":42},"outcome":"OnBook","outcome_detail":{"order_id":"834604710","limit_price":"60900","requested":"0.5","filled":"0.4","trade_ids":[834604724,834604725]},"trade_ids":[834604724,834604725],"created_at_ms":1735689600000,"sequencer_tx_hash":"0xstx","node_state_version":"12345678"},{"liquidation_id":6,"market_id":"0xeth","account_id":"0xacc","margin_group":null,"trigger":"Requested","requested_by":"0xreq","mark_price":null,"cancelled_order_ids":null,"cancelled_conditional_ids":null,"position_before":null,"position_after":null,"outcome":"OrdersCancelled","outcome_detail":null,"trade_ids":[],"created_at_ms":1735689500000,"sequencer_tx_hash":null,"node_state_version":"12345600"}],"pagination":{"next_cursor":null}}"#;
+        let body = br#"{"data":[{"liquidation_id":7,"market_id":"0xbtc","account_id":"0xacc","margin_group":"Cross","trigger":"OwnOrder","requested_by":null,"mark_price":"61250.5","cancelled_order_ids":["834604701"],"cancelled_conditional_ids":[],"position_before":{"direction":"Long","size":"0.5","revision":41},"position_after":{"direction":"Long","size":"0.1","revision":42},"outcome":"OnBook","outcome_detail":{"order_id":"834604710","limit_price":"60900","requested":"0.5","filled":"0.4","trade_ids":[834604724,834604725],"takeover":null},"trade_ids":[834604724,834604725],"created_at_ms":1735689600000,"sequencer_tx_hash":"0xstx","node_state_version":"12345678"},{"liquidation_id":6,"market_id":"0xeth","account_id":"0xacc","margin_group":null,"trigger":"Requested","requested_by":"0xreq","mark_price":null,"cancelled_order_ids":null,"cancelled_conditional_ids":null,"position_before":null,"position_after":null,"outcome":"OrdersCancelled","outcome_detail":null,"trade_ids":[],"created_at_ms":1735689500000,"sequencer_tx_hash":null,"node_state_version":"12345600"}],"pagination":{"next_cursor":null}}"#;
 
         let resp: ListLiquidationsResponse = parse_api_response(StatusCode::OK, body).unwrap();
 
@@ -1257,6 +1279,7 @@ mod tests {
                             requested: dec!(0.5),
                             filled: dec!(0.4),
                             trade_ids: vec![834604724, 834604725],
+                            takeover: None,
                         }
                     )),
                     trade_ids: vec![834604724, 834604725],
@@ -1287,13 +1310,35 @@ mod tests {
     }
 
     // the closes carry no tag: a takeover payload also satisfies the insurance close once its
-    // `reason` and `buffer` are ignored, so decoding it as a takeover pins the variant order
+    // `reason` and `buffer` are ignored, so decoding it as a takeover pins the variant order. An
+    // on-book close nests a takeover, which must stay inside the `OnBook` variant. A debt cover
+    // shares `fund` and `shortfall` with the insurance close and lacks its `liquidator_id`.
     #[test]
     fn each_liquidation_close_decodes_to_its_own_variant() {
+        let on_book = r#"{"order_id":"834604710","limit_price":"60900","requested":"0.5","filled":"0.4","trade_ids":[834604724],"takeover":{"reason":"Backstop","liquidator_id":"0xliq","trade_id":834604725,"size":"0.1","price":"60800","buffer":"2.5"}}"#;
         let takeover = r#"{"reason":"LargePosition","liquidator_id":"0xliq","trade_id":834604724,"size":"0.5","price":"61100","buffer":"12.5"}"#;
         let insurance = r#"{"liquidator_id":"0xliq","trade_id":834604724,"size":"0.5","price":"61100","fund":"0xfund","shortfall":"40"}"#;
         let adl = r#"{"price":null,"debt":"40","fills":[{"counterparty_id":"0xcp","trade_id":834604724,"size":"0.25"}]}"#;
+        let debt_cover = r#"{"fund":"0xfund","shortfall":"0.069228"}"#;
 
+        assert_eq!(
+            json::from_str::<LiquidationOutcomeDetail>(on_book).unwrap(),
+            LiquidationOutcomeDetail::OnBook(LiquidationOnBookClose {
+                order_id: "834604710".to_string(),
+                limit_price: dec!(60900),
+                requested: dec!(0.5),
+                filled: dec!(0.4),
+                trade_ids: vec![834604724],
+                takeover: Some(LiquidationTakeoverClose {
+                    reason: LiquidationTakeoverReason::Backstop,
+                    liquidator_id: "0xliq".to_string(),
+                    trade_id: 834604725,
+                    size: dec!(0.1),
+                    price: dec!(60800),
+                    buffer: Some(dec!(2.5)),
+                }),
+            })
+        );
         assert_eq!(
             json::from_str::<LiquidationOutcomeDetail>(takeover).unwrap(),
             LiquidationOutcomeDetail::Takeover(LiquidationTakeoverClose {
@@ -1328,6 +1373,60 @@ mod tests {
                 }],
             })
         );
+        assert_eq!(
+            json::from_str::<LiquidationOutcomeDetail>(debt_cover).unwrap(),
+            LiquidationOutcomeDetail::DebtCover(LiquidationDebtCover {
+                fund: "0xfund".to_string(),
+                shortfall: dec!(0.069228),
+            })
+        );
+    }
+
+    // the spec's example: a session with its own settings, and a holiday session that keeps the
+    // base settings
+    #[test]
+    fn trading_sessions_decode_with_and_without_settings() {
+        let sessions = r#"[{"name":"weekday","schedule":[{"priority":1,"hours":"Mo-Fr 09:30-16:00","timezone":"America/New_York","valid_from_ms":null,"valid_until_ms":null}],"settings":{"trading_bound":"0.05","low_liquidity_cutoff_fraction":"0.5","sla_target_fraction":"0.9","overall_targets":[{"distance_from_mid_bps":10,"target_notional":"100000"}],"market_maker_targets":[{"distance_from_mid_bps":10,"target_notional":"50000"}]}},{"name":"holiday","schedule":[{"priority":0,"hours":"2026 Dec 25; 2027 Jan 01","timezone":"America/New_York","valid_from_ms":1798156800000,"valid_until_ms":null}],"settings":null}]"#;
+
+        assert_eq!(
+            json::from_str::<Vec<MarketTradingSession>>(sessions).unwrap(),
+            vec![
+                MarketTradingSession {
+                    name: "weekday".to_string(),
+                    schedule: vec![MarketTradingSessionRule {
+                        priority: 1,
+                        hours: "Mo-Fr 09:30-16:00".to_string(),
+                        timezone: "America/New_York".to_string(),
+                        valid_from_ms: None,
+                        valid_until_ms: None,
+                    }],
+                    settings: Some(MarketTradingSessionSettings {
+                        trading_bound: dec!(0.05),
+                        low_liquidity_cutoff_fraction: dec!(0.5),
+                        sla_target_fraction: dec!(0.9),
+                        overall_targets: vec![LiquidityStep {
+                            distance_from_mid_bps: 10,
+                            target_notional: dec!(100000),
+                        }],
+                        market_maker_targets: vec![LiquidityStep {
+                            distance_from_mid_bps: 10,
+                            target_notional: dec!(50000),
+                        }],
+                    }),
+                },
+                MarketTradingSession {
+                    name: "holiday".to_string(),
+                    schedule: vec![MarketTradingSessionRule {
+                        priority: 0,
+                        hours: "2026 Dec 25; 2027 Jan 01".to_string(),
+                        timezone: "America/New_York".to_string(),
+                        valid_from_ms: Some(1798156800000),
+                        valid_until_ms: None,
+                    }],
+                    settings: None,
+                },
+            ]
+        );
     }
 
     fn account_event_kind(event: &AccountEvent) -> AccountEventType {
@@ -1342,6 +1441,7 @@ mod tests {
             AccountEvent::BackstopLiquidationCompleted(_) => {
                 AccountEventType::BackstopLiquidationCompleted
             }
+            AccountEvent::PositionAutoDeleveraged(_) => AccountEventType::PositionAutoDeleveraged,
             AccountEvent::PartialLiquidationCompleted(_) => {
                 AccountEventType::PartialLiquidationCompleted
             }
@@ -1351,7 +1451,7 @@ mod tests {
     // `data` carries no tag: every shape must land in the variant its envelope's `type` names
     #[test]
     fn every_account_event_decodes_to_the_variant_its_type_names() {
-        let body = br#"{"data":[{"type":"DepositCompleted","version":1,"data":{"id":"0001","settlement_tx_hash":"0xdep","account_id":"0xacc","amount":"1000.5","deposited_at_ms":1735689600000,"node_state_version":"12345678"}},{"type":"WithdrawalRequested","version":1,"data":{"account_id":"0xacc","nonce":4,"amount_requested":"500","initiated_at_ms":1735689650000,"release_at_timestamp_ms":1735689650000,"request_tx_hash":"0xreq"}},{"type":"WithdrawalCompleted","version":1,"data":{"account_id":"0xacc","nonce":4,"amount_withdrawn":"500","completion_status":"Success","completed_at_ms":1735689700000,"completion_tx_hash":"0xdone"}},{"type":"WithdrawalRejected","version":1,"data":{"account_id":"0xacc","nonce":5,"amount_requested":"200","status":"Expired","completion_status":null,"completed_at_ms":1735689750000,"completion_tx_hash":"0xexp"}},{"type":"OrderLiquidationCompleted","version":1,"data":{"liquidation_id":12,"market_id":"0xbtc","account_id":"0xacc","cancelled_order_ids":["834604701"],"created_at_ms":1735689800000}},{"type":"BackstopLiquidationCompleted","version":1,"data":{"liquidation_id":13,"market_id":"0xbtc","account_id":"0xacc","outcome":"Takeover","outcome_detail":{"reason":"Backstop","liquidator_id":"0xliq","trade_id":834604724,"size":"2.5","price":"61200","buffer":null},"position_before":{"direction":"Long","size":"2.5","revision":7},"created_at_ms":1735689850000}},{"type":"PartialLiquidationCompleted","version":1,"data":{"liquidation_id":14,"market_id":"0xbtc","account_id":"0xacc","position_before":{"direction":"Long","size":"0.5","revision":41},"position_after":{"direction":"Long","size":"0.1","revision":42},"created_at_ms":1735689900000}}],"pagination":{"next_cursor":null}}"#;
+        let body = br#"{"data":[{"type":"DepositCompleted","version":1,"data":{"id":"0001","settlement_tx_hash":"0xdep","account_id":"0xacc","amount":"1000.5","deposited_at_ms":1735689600000,"node_state_version":"12345678"}},{"type":"WithdrawalRequested","version":1,"data":{"account_id":"0xacc","nonce":4,"amount_requested":"500","initiated_at_ms":1735689650000,"release_at_timestamp_ms":1735689650000,"request_tx_hash":"0xreq"}},{"type":"WithdrawalCompleted","version":1,"data":{"account_id":"0xacc","nonce":4,"amount_withdrawn":"500","completion_status":"Success","completed_at_ms":1735689700000,"completion_tx_hash":"0xdone"}},{"type":"WithdrawalRejected","version":1,"data":{"account_id":"0xacc","nonce":5,"amount_requested":"200","status":"Expired","completion_status":null,"completed_at_ms":1735689750000,"completion_tx_hash":"0xexp"}},{"type":"OrderLiquidationCompleted","version":1,"data":{"liquidation_id":12,"market_id":"0xbtc","account_id":"0xacc","cancelled_order_ids":["834604701"],"created_at_ms":1735689800000,"sequencer_tx_hash":"0xstx12"}},{"type":"BackstopLiquidationCompleted","version":1,"data":{"liquidation_id":13,"market_id":"0xbtc","account_id":"0xacc","outcome":"Takeover","outcome_detail":{"reason":"Backstop","liquidator_id":"0xliq","trade_id":834604724,"size":"2.5","price":"61200","buffer":null},"position_before":{"direction":"Long","size":"2.5","revision":7},"created_at_ms":1735689850000,"sequencer_tx_hash":null}},{"type":"PositionAutoDeleveraged","version":1,"data":{"liquidation_id":15,"market_id":"0xbtc","account_id":"0xcpty","trade_id":834604726,"size":"1.5","price":"60500","mark_price":"60720.5","debt_share":"3.75","position_before":{"direction":"Short","size":"4","revision":18},"position_after":{"direction":"Short","size":"2.5","revision":19},"created_at_ms":1735689875000,"sequencer_tx_hash":"0xstx15"}},{"type":"PartialLiquidationCompleted","version":1,"data":{"liquidation_id":14,"market_id":"0xbtc","account_id":"0xacc","position_before":{"direction":"Long","size":"0.5","revision":41},"position_after":{"direction":"Long","size":"0.1","revision":42},"outcome_detail":{"order_id":"834604710","limit_price":"60900","requested":"0.5","filled":"0.4","trade_ids":[834604724,834604725],"takeover":null},"created_at_ms":1735689900000,"sequencer_tx_hash":"0xstx14"}}],"pagination":{"next_cursor":null}}"#;
 
         let resp: ListAccountEventsResponse = parse_api_response(StatusCode::OK, body).unwrap();
 
@@ -1372,6 +1472,7 @@ mod tests {
                 AccountEventType::WithdrawalRejected,
                 AccountEventType::OrderLiquidationCompleted,
                 AccountEventType::BackstopLiquidationCompleted,
+                AccountEventType::PositionAutoDeleveraged,
                 AccountEventType::PartialLiquidationCompleted,
             ]
         );
@@ -1388,7 +1489,43 @@ mod tests {
             })
         );
         assert_eq!(
+            resp.data[4].data,
+            AccountEvent::OrderLiquidationCompleted(OrderLiquidationCompleted {
+                liquidation_id: 12,
+                market_id: "0xbtc".to_string(),
+                account_id: "0xacc".to_string(),
+                cancelled_order_ids: vec!["834604701".to_string()],
+                created_at_ms: 1735689800000,
+                sequencer_tx_hash: Some("0xstx12".to_string()),
+            })
+        );
+        assert_eq!(
             resp.data[6].data,
+            AccountEvent::PositionAutoDeleveraged(PositionAutoDeleveraged {
+                liquidation_id: 15,
+                market_id: "0xbtc".to_string(),
+                account_id: "0xcpty".to_string(),
+                trade_id: 834604726,
+                size: dec!(1.5),
+                price: dec!(60500),
+                mark_price: Some(dec!(60720.5)),
+                debt_share: Some(dec!(3.75)),
+                position_before: Some(LiquidatedPosition {
+                    direction: Some(Direction::Short),
+                    size: dec!(4),
+                    revision: 18,
+                }),
+                position_after: Some(LiquidatedPosition {
+                    direction: Some(Direction::Short),
+                    size: dec!(2.5),
+                    revision: 19,
+                }),
+                created_at_ms: 1735689875000,
+                sequencer_tx_hash: Some("0xstx15".to_string()),
+            })
+        );
+        assert_eq!(
+            resp.data[7].data,
             AccountEvent::PartialLiquidationCompleted(PartialLiquidationCompleted {
                 liquidation_id: 14,
                 market_id: "0xbtc".to_string(),
@@ -1403,7 +1540,16 @@ mod tests {
                     size: dec!(0.1),
                     revision: 42,
                 }),
+                outcome_detail: LiquidationOnBookClose {
+                    order_id: "834604710".to_string(),
+                    limit_price: dec!(60900),
+                    requested: dec!(0.5),
+                    filled: dec!(0.4),
+                    trade_ids: vec![834604724, 834604725],
+                    takeover: None,
+                },
                 created_at_ms: 1735689900000,
+                sequencer_tx_hash: Some("0xstx14".to_string()),
             })
         );
     }

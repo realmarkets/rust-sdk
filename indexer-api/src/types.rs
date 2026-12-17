@@ -148,6 +148,7 @@ api_enum! {
         FundingPayment,
         InsuranceDraw,
         InsuranceCover,
+        ReferralCommission,
     }
 }
 
@@ -190,6 +191,7 @@ api_enum! {
         ImrBelowMarketReduceOnly,
         TooManyConditionals,
         AccountInLiquidation,
+        CancelledByPositionClose,
     }
 }
 
@@ -332,6 +334,9 @@ api_enum! {
         Adl,
         /// The market is suspended, so the position stays open
         Suspended,
+        /// The isolated position had no open contracts and its pool owed, so nothing was closed,
+        /// and the insurance fund covers the debt
+        DebtCover,
     }
 }
 
@@ -344,6 +349,9 @@ api_enum! {
         OwnOrder,
         /// The check that runs again when the hold-off of a partial liquidation ends
         HoldoffRecheck,
+        /// The check that runs at the start of each block on the isolated positions with no open
+        /// contracts, and finds a position whose pool owes
+        IsolatedDebt,
     }
 }
 
@@ -381,6 +389,19 @@ api_enum! {
 }
 
 api_enum! {
+    /// How much of a position the ADL fills closed. An ADL fill is an `AdlCounterparty` fill.
+    WasClosedByAdl {
+        /// No fill of the position was an ADL fill
+        No,
+        /// An ADL fill closed a part of the position and left it open; a later ordinary fill,
+        /// even one that closes the position, does not change it
+        Partial,
+        /// An ADL fill closed all that was left of the position
+        Full,
+    }
+}
+
+api_enum! {
     /// Domain event of an entry of the account events feed
     AccountEventType {
         DepositCompleted,
@@ -396,6 +417,9 @@ api_enum! {
         PartialLiquidationCompleted,
         /// A liquidator, the insurance fund, or ADL took over the position
         BackstopLiquidationCompleted,
+        /// ADL closed some or all of the position of the account, as the counterparty of a
+        /// liquidated position
+        PositionAutoDeleveraged,
     }
 }
 
@@ -494,6 +518,8 @@ pub struct MarketTicker {
     pub imr: Decimal,
     #[serde(alias = "mp")]
     pub mark_price: Decimal,
+    /// The index price of the market's last funding crank; the mark price until the market
+    /// gets its first crank
     #[serde(alias = "ip")]
     pub index_price: Decimal,
     /// Total open interest in base units. Always present in REST responses; may be null in
@@ -612,10 +638,6 @@ pub struct Account {
     /// Full on-chain identifier of the settlement asset
     #[serde(alias = "as")]
     pub asset_id: String,
-    /// Deprecated: the same value as `available_balance_for_trading`, which replaces it. The
-    /// indexer removes it in v0.35.0.
-    #[serde(alias = "ab")]
-    pub available_balance: Option<Decimal>,
     /// The amount that the account can use as margin for new orders and positions
     #[serde(default, alias = "abt")]
     pub available_balance_for_trading: Option<Decimal>,
@@ -630,6 +652,27 @@ pub struct Account {
     /// Total account equity (balance + unrealised PnL)
     #[serde(alias = "e")]
     pub equity: Option<Decimal>,
+    /// Cross group collateral plus its unrealised PnL
+    #[serde(default, alias = "ec")]
+    pub equity_cross: Option<Decimal>,
+    /// Isolated groups' collateral plus their unrealised PnL
+    #[serde(default, alias = "ei")]
+    pub equity_isolated: Option<Decimal>,
+    /// Sum of the open positions' absolute mark notional, excluding orders
+    #[serde(default, alias = "pmn")]
+    pub position_mark_notional: Option<Decimal>,
+    /// `position_mark_notional` of the cross positions
+    #[serde(default, alias = "pmnc")]
+    pub position_mark_notional_cross: Option<Decimal>,
+    /// `position_mark_notional` of the isolated positions
+    #[serde(default, alias = "pmni")]
+    pub position_mark_notional_isolated: Option<Decimal>,
+    /// Sum of `mmr * exposure_notional` over the cross positions
+    #[serde(default, alias = "mm")]
+    pub maintenance_margin: Option<Decimal>,
+    /// `maintenance_margin / equity_cross`; `None` when `equity_cross` <= 0
+    #[serde(default, alias = "mmu")]
+    pub maintenance_margin_usage: Option<Decimal>,
     #[serde(alias = "macc")]
     pub margin_allocated_cross_contracts: Option<Decimal>,
     #[serde(alias = "maic")]
@@ -686,12 +729,6 @@ pub struct Account {
     /// Timestamp when real-time computed values were last refreshed
     #[serde(default, alias = "vra_ms")]
     pub values_refreshed_at_ms: Option<u64>,
-    #[serde(alias = "mft")]
-    pub maker_fee_tier: u64,
-    #[serde(alias = "tft")]
-    pub taker_fee_tier: u64,
-    #[serde(alias = "dt")]
-    pub discount_tier: u64,
     /// One entry for each fee config of the markets on `asset_id`. Empty when served by an
     /// indexer predating the field.
     #[serde(default, alias = "fs")]
@@ -826,10 +863,6 @@ pub struct Position {
     /// Latest DEX revision processed for the account and market when the row was last written
     #[serde(alias = "slr")]
     pub settlement_revision: i64,
-    /// Deprecated: the same value as `settlement_revision`, which replaces it. The indexer
-    /// removes it in v0.35.0.
-    #[serde(alias = "cr")]
-    pub confirmed_revision: i64,
     #[serde(alias = "st")]
     pub status: PositionStatus,
     /// Real-time computed values (mark price, PnL, margin allocations); `None` when
@@ -875,10 +908,22 @@ pub struct Position {
     pub liquidated_volume: Option<Decimal>,
     #[serde(alias = "wl")]
     pub was_liquidated: Option<WasLiquidated>,
+    /// `None` on a row the indexer stored before the field existed
+    #[serde(default, alias = "wa")]
+    pub was_closed_by_adl: Option<WasClosedByAdl>,
     #[serde(alias = "av")]
     pub adl_volume: Option<Decimal>,
     #[serde(alias = "at")]
     pub adl_turnover: Option<Decimal>,
+    /// The mark price of the latest liquidation round that closed some of the position; `None`
+    /// until a round closes some of it. A closed position keeps it.
+    #[serde(default, alias = "lmp")]
+    pub liquidation_mark_price: Option<Decimal>,
+    /// The price at which the liquidator took the position over in the round of
+    /// `liquidation_mark_price`: the mark moved in the liquidator's favour by the market's
+    /// backstop buffer. `None` when that round closed the position in another way.
+    #[serde(default, alias = "ltp")]
+    pub liquidation_takeover_price: Option<Decimal>,
     #[serde(alias = "lt")]
     pub liquidated_turnover: Option<Decimal>,
     #[serde(default, alias = "mfo")]
@@ -909,6 +954,10 @@ pub struct PositionLiveValues {
     pub margin_allocated_contracts: Decimal,
     #[serde(alias = "mao")]
     pub margin_allocated_orders: Decimal,
+    /// `max(|mark notional + bids value|, |mark notional - asks value|)`, so resting orders
+    /// included
+    #[serde(default, alias = "en")]
+    pub exposure_notional: Option<Decimal>,
     #[serde(default, alias = "up")]
     pub unrealised_pnl: Option<Decimal>,
     #[serde(default, alias = "lp")]
@@ -922,8 +971,6 @@ pub struct RealisedPnlAttributionPosition {
     pub trade_pnl: Decimal,
     #[serde(alias = "tf")]
     pub trade_fee: Decimal,
-    #[serde(alias = "lct")]
-    pub liquidation_collateral_transfer: Decimal,
     #[serde(alias = "fp")]
     pub funding_payments: Decimal,
 }
@@ -966,6 +1013,10 @@ pub struct Market {
     pub protections: MarketProtections,
     /// Current trading mode and reason codes
     pub trading_mode: MarketTradingMode,
+    /// The named trading sessions, each with the schedule that makes it active and the settings
+    /// that it applies. When no session is active, the market trades on its base settings. Empty
+    /// when the market has no session config.
+    pub trading_sessions: Vec<MarketTradingSession>,
     /// Insurance configuration for the market
     pub insurance: Option<MarketInsurance>,
     /// Special participant assignments (market makers, designated liquidator)
@@ -1016,6 +1067,9 @@ pub struct FeeConfig {
 }
 
 /// Margin and ADL parameters for the market's risk engine.
+///
+/// The six on-book partial liquidation parameters, `safety_margin` through
+/// `large_position_notional`, are `None` together, on a market that holds none on chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketRiskEngine {
     /// Initial Margin Requirement as a fraction
@@ -1028,6 +1082,30 @@ pub struct MarketRiskEngine {
     pub adl_bucket_count: i64,
     /// Price buffer applied when computing the backstop (insurance-funded) liquidation price
     pub backstop_liquidation_price_buffer: Decimal,
+    /// Where the target margin ratio of an on-book partial liquidation sits between the
+    /// maintenance margin ratio (0) and the initial margin ratio (1):
+    /// `mmr + (imr - mmr) * safety_margin`
+    #[serde(default)]
+    pub safety_margin: Option<Decimal>,
+    /// The largest notional, in the settlement asset, that one on-book liquidation order closes
+    #[serde(default)]
+    pub max_block_notional: Option<Decimal>,
+    /// The furthest from the best bid or ask that an on-book liquidation order fills, as a
+    /// fraction of that price
+    #[serde(default)]
+    pub max_slippage: Option<Decimal>,
+    /// The wait before the next round of on-book liquidation orders, in milliseconds
+    #[serde(default)]
+    pub hold_off_ms: Option<Decimal>,
+    /// The share of the maintenance margin of the open contracts (`mmr` times the absolute mark
+    /// notional) below which equity is too low for an on-book liquidation
+    #[serde(default)]
+    pub backstop_ratio: Option<Decimal>,
+    /// The absolute mark notional, in the settlement asset, above which a position is too large
+    /// for an on-book liquidation; `0` makes every position too large. A chain value above
+    /// `Decimal::MAX` reads as `Decimal::MAX`.
+    #[serde(default)]
+    pub large_position_notional: Option<Decimal>,
 }
 
 /// Funding-rate parameters for the market.
@@ -1141,6 +1219,46 @@ pub struct MarketSystemTradingMode {
     pub schedule: Vec<MarketTradingPeriod>,
 }
 
+/// A named trading session of a market
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketTradingSession {
+    pub name: String,
+    /// The rules that make the session active
+    pub schedule: Vec<MarketTradingSessionRule>,
+    /// The settings that replace the base settings of the market while the session is active;
+    /// `None` when the market keeps its base settings
+    #[serde(default)]
+    pub settings: Option<MarketTradingSessionSettings>,
+}
+
+/// A rule that makes its trading session active
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketTradingSessionRule {
+    /// The position of the rule in the session config of the market, from 0. Of the active
+    /// rules, the rule with the lowest priority selects its session.
+    pub priority: u64,
+    /// An OpenStreetMap `opening_hours` expression, in the local time of `timezone`
+    pub hours: String,
+    /// An IANA time zone name
+    pub timezone: String,
+    /// The start of the validity window of the rule; `None` when the window has no start
+    #[serde(default)]
+    pub valid_from_ms: Option<u64>,
+    /// The end of the validity window of the rule; `None` when the window has no end
+    #[serde(default)]
+    pub valid_until_ms: Option<u64>,
+}
+
+/// The market settings that a trading session applies in place of the base settings
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarketTradingSessionSettings {
+    pub trading_bound: Decimal,
+    pub low_liquidity_cutoff_fraction: Decimal,
+    pub sla_target_fraction: Decimal,
+    pub overall_targets: Vec<LiquidityStep>,
+    pub market_maker_targets: Vec<LiquidityStep>,
+}
+
 /// Market protections configuration
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarketProtections {
@@ -1229,7 +1347,8 @@ pub struct SequencerInfo {
     pub last_completed_block: Option<CompletedBlockInfo>,
 }
 
-/// Last received DEX checkpoint
+/// The last DEX checkpoint the indexer processed. With no DEX activity it still advances at
+/// least every 5 seconds of chain time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckPointInfo {
     pub last_checkpoint_id: i64,
@@ -1315,10 +1434,6 @@ pub struct Fill {
     /// block-start hash, so it does not identify one block.
     #[serde(default, alias = "stx")]
     pub sequencer_tx_hash: Option<String>,
-    /// Deprecated: the same value as `sequencer_tx_hash`, which replaces it. The indexer removes
-    /// it in v0.35.0.
-    #[serde(alias = "tx")]
-    pub tx_hash: Option<String>,
     /// The IOTA transaction that settled the fill; `None` until the fill settles, and for good
     /// on a row written before the field existed. One IOTA transaction settles both sides of a
     /// trade and can settle several trades.
@@ -1335,8 +1450,6 @@ pub struct RealisedPnlAttributionFill {
     pub trade_pnl: Decimal,
     #[serde(alias = "tf")]
     pub trade_fee: Decimal,
-    #[serde(alias = "lct")]
-    pub liquidation_collateral_transfer: Decimal,
 }
 
 /// List margin modes response containing margin modes and pagination info
@@ -1602,8 +1715,8 @@ pub struct LiquidatedPosition {
 ///
 /// The wire form carries no tag: the keys tell the closes apart. Variants are tried in
 /// declaration order, and each requires a key that the payloads of the later ones lack
-/// (`order_id`, `reason`, `liquidator_id`), so the first that decodes is the right one even
-/// though unknown keys are ignored. The order matches the indexer's and must not change.
+/// (`order_id`, `reason`, `liquidator_id`, `fills`), so the first that decodes is the right one
+/// even though unknown keys are ignored. The order matches the indexer's and must not change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LiquidationOutcomeDetail {
@@ -1611,6 +1724,7 @@ pub enum LiquidationOutcomeDetail {
     Takeover(LiquidationTakeoverClose),
     InsuranceTakeover(LiquidationInsuranceClose),
     Adl(LiquidationAdlClose),
+    DebtCover(LiquidationDebtCover),
 }
 
 /// The close of a liquidation order on the book (`OnBook`)
@@ -1628,6 +1742,10 @@ pub struct LiquidationOnBookClose {
     /// In the order that they traded
     #[serde(alias = "tids")]
     pub trade_ids: Vec<u64>,
+    /// The takeover of what the close left of an isolated position, in the same round; `None`
+    /// when the book closed all of the position, and on a cross position
+    #[serde(default, alias = "tk")]
+    pub takeover: Option<LiquidationTakeoverClose>,
 }
 
 /// The takeover of a solvent position by the designated liquidator (`Takeover`)
@@ -1687,6 +1805,18 @@ pub struct LiquidationAdlClose {
     /// One per counterparty, in the order that they filled
     #[serde(alias = "fl")]
     pub fills: Vec<LiquidationAdlFill>,
+}
+
+/// The insurance cover of the debt of an isolated position with no open contracts
+/// (`DebtCover`); no trade closes anything
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiquidationDebtCover {
+    /// The insurance fund config that the market settles against
+    #[serde(alias = "fu")]
+    pub fund: String,
+    /// The debt that the fund must cover, in the settlement asset
+    #[serde(alias = "sf")]
+    pub shortfall: Decimal,
 }
 
 /// One counterparty of an auto-deleveraging close
@@ -2123,6 +2253,7 @@ pub enum AccountEvent {
     WithdrawalRejected(WithdrawalRejected),
     OrderLiquidationCompleted(OrderLiquidationCompleted),
     BackstopLiquidationCompleted(BackstopLiquidationCompleted),
+    PositionAutoDeleveraged(PositionAutoDeleveraged),
     PartialLiquidationCompleted(PartialLiquidationCompleted),
 }
 
@@ -2200,6 +2331,9 @@ pub struct OrderLiquidationCompleted {
     pub cancelled_order_ids: Vec<String>,
     #[serde(alias = "ca_ms")]
     pub created_at_ms: u64,
+    /// The sequencer transaction of the round; `None` when its [`Liquidation`] has none
+    #[serde(default, alias = "stx")]
+    pub sequencer_tx_hash: Option<String>,
 }
 
 /// The fields of [`Liquidation`] that a round with the `Takeover`, `InsuranceTakeover` or `Adl`
@@ -2221,6 +2355,49 @@ pub struct BackstopLiquidationCompleted {
     pub position_before: Option<LiquidatedPosition>,
     #[serde(alias = "ca_ms")]
     pub created_at_ms: u64,
+    /// The sequencer transaction of the round; `None` when its [`Liquidation`] has none
+    #[serde(default, alias = "stx")]
+    pub sequencer_tx_hash: Option<String>,
+}
+
+/// One fill of a round with the `Adl` outcome, in the feed of the counterparty that it
+/// deleveraged. The liquidated account gets the round as [`BackstopLiquidationCompleted`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionAutoDeleveraged {
+    #[serde(alias = "i")]
+    pub liquidation_id: i64,
+    #[serde(alias = "m")]
+    pub market_id: String,
+    /// The counterparty
+    #[serde(alias = "a")]
+    pub account_id: String,
+    #[serde(alias = "tid")]
+    pub trade_id: u64,
+    #[serde(alias = "s")]
+    pub size: Decimal,
+    /// The one price of every fill of the round
+    #[serde(alias = "p")]
+    pub price: Decimal,
+    /// The mark of the round; `None` on a market with no mark yet
+    #[serde(default, alias = "mp")]
+    pub mark_price: Option<Decimal>,
+    /// The part of the round's debt that this fill took, in the settlement asset: the debt times
+    /// the size of the fill, divided by the size of every fill. The last fill takes the rounding
+    /// remainder, so the shares add up to the debt. `None` when the round states no debt.
+    #[serde(default, alias = "ds")]
+    pub debt_share: Option<Decimal>,
+    /// `None` when the indexer holds the counterparty's position only at a later revision
+    #[serde(default, alias = "pb")]
+    pub position_before: Option<LiquidatedPosition>,
+    /// `None` under the same condition as `position_before`; `direction` is `None` when the
+    /// fill closed the position
+    #[serde(default, alias = "pa")]
+    pub position_after: Option<LiquidatedPosition>,
+    #[serde(alias = "ca_ms")]
+    pub created_at_ms: u64,
+    /// The sequencer transaction of the round; `None` when its [`Liquidation`] has none
+    #[serde(default, alias = "stx")]
+    pub sequencer_tx_hash: Option<String>,
 }
 
 /// The fields of [`Liquidation`] that a round with the `OnBook` outcome sets
@@ -2237,6 +2414,12 @@ pub struct PartialLiquidationCompleted {
     pub position_before: Option<LiquidatedPosition>,
     #[serde(default, alias = "pa")]
     pub position_after: Option<LiquidatedPosition>,
+    /// The `OnBook` close
+    #[serde(alias = "od")]
+    pub outcome_detail: LiquidationOnBookClose,
     #[serde(alias = "ca_ms")]
     pub created_at_ms: u64,
+    /// The sequencer transaction of the round; `None` when its [`Liquidation`] has none
+    #[serde(default, alias = "stx")]
+    pub sequencer_tx_hash: Option<String>,
 }

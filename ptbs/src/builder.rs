@@ -1,4 +1,5 @@
 use alloy_primitives::U256;
+use anyhow::bail;
 use iota_sdk_types::{Address, Argument, Command, Input, ObjectId, ProgrammableTransaction};
 
 use crate::{
@@ -282,6 +283,49 @@ impl IntoArgument for Option<U256> {
     }
 }
 
+// bcs-encodes to a Move `vector<u256>` pure arg: a length, then each value as the
+// same 32 little-endian bytes as the `U256` impl above
+impl IntoArgument for Vec<U256> {
+    fn pure<C: ObjectArgCacheT>(
+        self,
+        builder: &mut ProgrammableTransactionBuilder,
+        _: &mut C,
+    ) -> anyhow::Result<Argument> {
+        let values: Vec<[u8; 32]> = self.iter().map(|value| value.to_le_bytes()).collect();
+        return builder.pure(values);
+    }
+
+    async fn obj<C: ObjectArgCacheT>(
+        self,
+        _: &mut ProgrammableTransactionBuilder,
+        _: &mut C,
+        _: bool,
+    ) -> anyhow::Result<Argument> {
+        bail!("a Vec<U256> is a pure argument, never an object");
+    }
+}
+
+// bcs-encodes to a Move `vector<vector<u8>>` pure arg — e.g. one RedStone signature
+// per signed value
+impl IntoArgument for Vec<Vec<u8>> {
+    fn pure<C: ObjectArgCacheT>(
+        self,
+        builder: &mut ProgrammableTransactionBuilder,
+        _: &mut C,
+    ) -> anyhow::Result<Argument> {
+        return builder.pure(self);
+    }
+
+    async fn obj<C: ObjectArgCacheT>(
+        self,
+        _: &mut ProgrammableTransactionBuilder,
+        _: &mut C,
+        _: bool,
+    ) -> anyhow::Result<Argument> {
+        bail!("a Vec<Vec<u8>> is a pure argument, never an object");
+    }
+}
+
 // bcs-encodes to a Move `vector<ID>` pure arg — an ObjectId is an address, and an
 // ID wraps one, so the two share a serialized form
 impl IntoArgument for Vec<ObjectId> {
@@ -317,6 +361,32 @@ mod tests {
         async fn get(&mut self, _: &str) -> anyhow::Result<Input> {
             panic!("a pure argument never reaches the object cache");
         }
+    }
+
+    // a RedStone round's values and signatures are only ever pure arguments: asked for as an
+    // object, each is refused rather than panicking the caller
+    #[tokio::test]
+    async fn a_rounds_vectors_are_refused_as_objects() {
+        let mut builder = ProgrammableTransactionBuilder::new();
+
+        let values = vec![U256::from(1u8)]
+            .obj(&mut builder, &mut NoCache, false)
+            .await
+            .unwrap_err();
+        let signatures = vec![vec![0x1bu8; 65]]
+            .obj(&mut builder, &mut NoCache, false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            values.to_string(),
+            "a Vec<U256> is a pure argument, never an object"
+        );
+        assert_eq!(
+            signatures.to_string(),
+            "a Vec<Vec<u8>> is a pure argument, never an object"
+        );
+        assert!(builder.finish().inputs.is_empty());
     }
 
     // a Move `vector<ID>` is a bcs vector of raw 32-byte addresses. ObjectId's serde
@@ -375,6 +445,41 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    // a Move `vector<u256>` is a bcs length, then each u256 as its 32 little-endian
+    // bytes with no length prefix of its own
+    #[test]
+    fn u256_vectors_encode_as_a_length_then_32_bytes_each() {
+        let mut builder = ProgrammableTransactionBuilder::new();
+        Vec::<U256>::new().pure(&mut builder, &mut NoCache).unwrap();
+        vec![U256::from(0x0102u64), U256::MAX]
+            .pure(&mut builder, &mut NoCache)
+            .unwrap();
+
+        let mut two = vec![2u8, 0x02, 0x01];
+        two.extend([0u8; 30]);
+        two.extend([0xff; 32]);
+
+        let inputs = builder.finish().inputs;
+        assert_eq!(inputs, vec![Input::Pure(vec![0u8]), Input::Pure(two)]);
+    }
+
+    // a Move `vector<vector<u8>>` is a bcs length, then each byte vector with its own
+    // length: a 65-byte signature carries one byte of it
+    #[test]
+    fn byte_vector_vectors_encode_each_with_its_length() {
+        let signatures = vec![vec![0xab; 65], vec![], vec![1, 2, 3]];
+
+        let mut builder = ProgrammableTransactionBuilder::new();
+        signatures.pure(&mut builder, &mut NoCache).unwrap();
+
+        let mut expected = vec![3u8, 65];
+        expected.extend([0xab; 65]);
+        expected.extend([0, 3, 1, 2, 3]);
+
+        let inputs = builder.finish().inputs;
+        assert_eq!(inputs, vec![Input::Pure(expected)]);
     }
 
     // a Move `Option<u256>` is a bcs vector of at most one u256, and a u256 is its

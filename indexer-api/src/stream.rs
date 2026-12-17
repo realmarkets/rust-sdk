@@ -1265,7 +1265,7 @@ mod tests {
 
     #[test]
     fn decodes_an_account_event_of_an_unregistered_account() {
-        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Account","d":{"sv":"9","i":"0xacc","oid":"0xobj","ca_ms":1792003084156,"rga_ms":null,"ua_ms":1792003735927,"a":null,"ai":null,"as":"0x2::usdc::USDC","rp":"0","sb":[{"as":"0x2::usdc::USDC","b":"7"}],"cd":true,"cw":true,"ct":true,"idle":true,"irle":false,"iwse":true,"ois":false,"cwc":0,"cwt":"0","awcda":true,"acwda":false,"mft":0,"tft":0,"dt":0}}"#;
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Account","d":{"sv":"9","i":"0xacc","oid":"0xobj","ca_ms":1792003084156,"rga_ms":null,"ua_ms":1792003735927,"a":null,"ai":null,"as":"0x2::usdc::USDC","rp":"0","sb":[{"as":"0x2::usdc::USDC","b":"7"}],"cd":true,"cw":true,"ct":true,"idle":true,"irle":false,"iwse":true,"ois":false,"cwc":0,"cwt":"0","awcda":true,"acwda":false}}"#;
         let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
             panic!("expected a data event");
         };
@@ -1285,6 +1285,24 @@ mod tests {
         };
         assert_eq!(balance.asset_id, "0x2::usdc::USDC");
         assert_eq!(balance.balance.to_string(), "7");
+    }
+
+    #[test]
+    fn decodes_the_margin_totals_of_an_account_event_in_their_short_form() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Account","d":{"sv":"9","i":"0xacc","oid":"0xobj","ca_ms":1792003084156,"rga_ms":1792003084156,"ua_ms":1792003735927,"a":"0xowner","ai":"3","as":"0x2::usdc::USDC","rp":"0","e":"10250","ec":"10250","ei":"0","pmn":"30000","pmnc":"30000","pmni":"0","mm":"1025","mmu":"0.1","sb":[],"cd":true,"cw":true,"ct":true,"idle":false,"irle":false,"iwse":false,"ois":false,"cwc":0,"cwt":"0","awcda":false,"acwda":false,"fs":[]}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        let StreamEventData::Account(account) = event.data else {
+            panic!("expected an account, got {:?}", event.data);
+        };
+        assert_eq!(account.equity_cross, Some(dec!(10250)));
+        assert_eq!(account.equity_isolated, Some(dec!(0)));
+        assert_eq!(account.position_mark_notional, Some(dec!(30000)));
+        assert_eq!(account.position_mark_notional_cross, Some(dec!(30000)));
+        assert_eq!(account.position_mark_notional_isolated, Some(dec!(0)));
+        assert_eq!(account.maintenance_margin, Some(dec!(1025)));
+        assert_eq!(account.maintenance_margin_usage, Some(dec!(0.1)));
     }
 
     #[test]
@@ -1344,6 +1362,80 @@ mod tests {
         );
     }
 
+    // an isolated position with no open contracts whose pool owes: the fund covers the debt and
+    // nothing trades
+    #[test]
+    fn decodes_a_debt_cover_liquidation_in_its_short_form() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Liquidation","d":{"i":15,"m":"0xeth","a":"0xacc","mg":"Isolated","tr":"IsolatedDebt","rb":null,"mp":"64.12","co":["151","152"],"cco":[],"pb":{"d":null,"s":"0","r":12},"pa":{"d":null,"s":"0","r":12},"oc":"DebtCover","od":{"fu":"0xfund","sf":"0.069228"},"tids":[],"ca_ms":1783382400500,"stx":"0xstx"}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::Liquidation(Liquidation {
+                node_state_version: String::new(),
+                liquidation_id: 15,
+                market_id: "0xeth".to_string(),
+                account_id: "0xacc".to_string(),
+                margin_group: Some(LiquidationMarginGroup::Isolated),
+                trigger: LiquidationTrigger::IsolatedDebt,
+                requested_by: None,
+                mark_price: Some(dec!(64.12)),
+                cancelled_order_ids: Some(vec!["151".to_string(), "152".to_string()]),
+                cancelled_conditional_ids: Some(vec![]),
+                position_before: Some(LiquidatedPosition {
+                    direction: None,
+                    size: dec!(0),
+                    revision: 12,
+                }),
+                position_after: Some(LiquidatedPosition {
+                    direction: None,
+                    size: dec!(0),
+                    revision: 12,
+                }),
+                outcome: LiquidationOutcome::DebtCover,
+                outcome_detail: Some(LiquidationOutcomeDetail::DebtCover(LiquidationDebtCover {
+                    fund: "0xfund".to_string(),
+                    shortfall: dec!(0.069228),
+                })),
+                trade_ids: vec![],
+                created_at_ms: 1783382400500,
+                sequencer_tx_hash: Some("0xstx".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn decodes_a_position_frame_with_its_adl_close() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Position","d":{"ai":"0xcpty","m":"0xbtc","i":0,"r":19,"slr":19,"st":"Open","s":"2.5","tv":"4","tt":"242000","d":"Short","rp":"0","rpa":{"tp":"0","tf":"0","fp":"0"},"cv":"1.5","wl":"No","wa":"Partial","av":"1.5","at":"90750"}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        let StreamEventData::Position(position) = event.data else {
+            panic!("expected a position, got {:?}", event.data);
+        };
+        assert_eq!(position.settlement_revision, 19);
+        assert_eq!(position.was_liquidated, Some(WasLiquidated::No));
+        assert_eq!(position.was_closed_by_adl, Some(WasClosedByAdl::Partial));
+        assert_eq!(position.adl_volume, Some(dec!(1.5)));
+        assert_eq!(position.adl_turnover, Some(dec!(90750)));
+    }
+
+    #[test]
+    fn decodes_the_exposure_notional_of_a_position_frame() {
+        let text = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"Position","d":{"ai":"0xacc","m":"0xbtc","i":0,"r":19,"slr":19,"st":"Open","s":"0.5","tv":"0.5","tt":"40000","d":"Long","rp":"0","rpa":{"tp":"0","tf":"0","fp":"0"},"cv":"0","pv":{"fr":true,"ra_ms":1792003735927,"mp":"80000","hsp":false,"nv":"40000","mnv":"100000","mac":"3000","mao":"500","en":"80150","up":"0","lp":"44000"}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(text).unwrap() else {
+            panic!("expected a data event");
+        };
+        let StreamEventData::Position(position) = event.data else {
+            panic!("expected a position, got {:?}", event.data);
+        };
+        let Some(live_values) = position.live_values else {
+            panic!("expected live values");
+        };
+        assert_eq!(live_values.exposure_notional, Some(dec!(80150)));
+    }
+
     #[test]
     fn decodes_account_events_in_their_short_form() {
         let rejected = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"WithdrawalRejected","v":1,"d":{"ai":"0xacc","n":5,"ar":"200","s":"Completed","cs":"Failure","ca_ms":1783382400500,"ctx":"0xctx"}}}"#;
@@ -1384,6 +1476,87 @@ mod tests {
                     amount: dec!(1000.5),
                     settlement_tx_hash: "0xdep".to_string(),
                     deposited_at_ms: 1783382400500,
+                }),
+            })
+        );
+
+        // the book closed part of an isolated position and the liquidator took over the rest
+        let partial = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"PartialLiquidationCompleted","v":1,"d":{"i":14,"m":"0xbtc","a":"0xacc","pb":{"d":"Long","s":"0.5","r":41},"pa":{"d":null,"s":"0","r":42},"od":{"oid":"834604710","lp":"60900","rq":"0.5","f":"0.4","tids":[834604724],"tk":{"rs":"Backstop","li":"0xliq","tid":834604725,"s":"0.1","p":"60800","b":"2.5"}},"ca_ms":1783382400500,"stx":"0xstx"}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(partial).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::AccountEvent(AccountEventEnvelope {
+                event_type: AccountEventType::PartialLiquidationCompleted,
+                version: 1,
+                data: AccountEvent::PartialLiquidationCompleted(PartialLiquidationCompleted {
+                    liquidation_id: 14,
+                    market_id: "0xbtc".to_string(),
+                    account_id: "0xacc".to_string(),
+                    position_before: Some(LiquidatedPosition {
+                        direction: Some(Direction::Long),
+                        size: dec!(0.5),
+                        revision: 41,
+                    }),
+                    position_after: Some(LiquidatedPosition {
+                        direction: None,
+                        size: dec!(0),
+                        revision: 42,
+                    }),
+                    outcome_detail: LiquidationOnBookClose {
+                        order_id: "834604710".to_string(),
+                        limit_price: dec!(60900),
+                        requested: dec!(0.5),
+                        filled: dec!(0.4),
+                        trade_ids: vec![834604724],
+                        takeover: Some(LiquidationTakeoverClose {
+                            reason: LiquidationTakeoverReason::Backstop,
+                            liquidator_id: "0xliq".to_string(),
+                            trade_id: 834604725,
+                            size: dec!(0.1),
+                            price: dec!(60800),
+                            buffer: Some(dec!(2.5)),
+                        }),
+                    },
+                    created_at_ms: 1783382400500,
+                    sequencer_tx_hash: Some("0xstx".to_string()),
+                }),
+            })
+        );
+
+        // ADL closed the counterparty's whole position; the round states no debt, and its
+        // liquidation has no sequencer transaction
+        let adl = r#"{"v":1,"t_ms":1783382401000,"sv":"9","n":"AccountEvent","d":{"t":"PositionAutoDeleveraged","v":1,"d":{"i":15,"m":"0xbtc","a":"0xcpty","tid":834604726,"s":"1.5","p":"60500","mp":null,"ds":null,"pb":{"d":"Short","s":"1.5","r":18},"pa":{"d":null,"s":"0","r":19},"ca_ms":1783382400500,"stx":null}}}"#;
+        let StreamMessage::Event(event) = parse_stream_message(adl).unwrap() else {
+            panic!("expected a data event");
+        };
+        assert_eq!(
+            event.data,
+            StreamEventData::AccountEvent(AccountEventEnvelope {
+                event_type: AccountEventType::PositionAutoDeleveraged,
+                version: 1,
+                data: AccountEvent::PositionAutoDeleveraged(PositionAutoDeleveraged {
+                    liquidation_id: 15,
+                    market_id: "0xbtc".to_string(),
+                    account_id: "0xcpty".to_string(),
+                    trade_id: 834604726,
+                    size: dec!(1.5),
+                    price: dec!(60500),
+                    mark_price: None,
+                    debt_share: None,
+                    position_before: Some(LiquidatedPosition {
+                        direction: Some(Direction::Short),
+                        size: dec!(1.5),
+                        revision: 18,
+                    }),
+                    position_after: Some(LiquidatedPosition {
+                        direction: None,
+                        size: dec!(0),
+                        revision: 19,
+                    }),
+                    created_at_ms: 1783382400500,
+                    sequencer_tx_hash: None,
                 }),
             })
         );
